@@ -312,6 +312,24 @@ scenario("Dec: population falls back a vintage", {
   }))
 })
 
+# Both arrival orders: whatever is saved for Alabama must hold only Alabama
+for (first in c("state", "audit")) local({
+  id <- paste0("Audit with a state change (", first, " first): no mixed-up states")
+  scenario(id, {
+    reset_mock(); a <- load_app(SEEDED)
+    testServer(a$app, quietly({
+      start_inputs(session)
+      if (first == "state") session$setInputs(state = "01", audit = 1) else session$setInputs(audit = 1, state = "01")
+      saved <- Sys.glob(file.path(a$dir, "cache", "audit_*.rds"))
+      ok <- all(vapply(saved, function(f) all(readRDS(f)$state_code == substr(basename(f), 7, 8)), NA))
+      check(id, ok, paste(length(saved), "saved"))
+      if (length(saved) == 0) session$setInputs(audit = 2)
+      check(paste0("Audit then runs for the new state (", first, " first)"),
+            length(Sys.glob(file.path(a$dir, "cache", "audit_01_*.rds"))) == 1)
+    }))
+  })
+})
+
 # --- 3. #3 Download: a partial answer is never cached ---------------------------
 scenario("#3 download, PM2.5 fails: not cached, visitor warned", {
   reset_mock(); MOCK$fail_monitors <- "88101"; a <- load_app()

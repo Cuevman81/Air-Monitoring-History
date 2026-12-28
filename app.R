@@ -294,7 +294,7 @@ load_audit <- function(state_code, raw) {
   open  <- raw %>% filter(is.na(close_date)) %>% mutate(poc = as.character(poc))
   flags <- saved %>%
     mutate(poc = as.character(poc)) %>%
-    semi_join(open, by = c("county_code", "site_number", "parameter_code", "poc"))
+    semi_join(open, by = c("state_code", "county_code", "site_number", "parameter_code", "poc"))
   attr(flags, "run")     <- attr(saved, "run")
   attr(flags, "n_codes") <- attr(saved, "n_codes")
   attr(flags, "closed_since") <- nrow(saved) - nrow(flags)
@@ -502,7 +502,7 @@ server <- function(input, output, session) {
   }
   
   # Reactive values to hold the current raw data and population
-  data_store <- reactiveValues(raw = NULL, history = NULL, pop = NA, pop_vintage = NULL, trigger = 0,
+  data_store <- reactiveValues(raw = NULL, raw_state = NULL, history = NULL, pop = NA, pop_vintage = NULL, trigger = 0,
                                total_counties_in_state = NULL, audit_flags = NULL,
                                fetched = NULL, sync_pending = NULL)
 
@@ -544,6 +544,13 @@ server <- function(input, output, session) {
     state_code <- input$state
     req(state_code %in% state_df$stateFIPS)
     req(data_store$raw)
+    # A state change and an audit click can arrive together, before the new
+    # state's data is loaded. Auditing then would save one state's monitors as
+    # another state's audit, for every visitor.
+    if (!identical(data_store$raw_state, state_code)) {
+      showNotification("This state's data is still loading. Try the audit again in a moment.", type = "warning")
+      return()
+    }
 
     audit_year <- default_audit_year()
     audit_path <- audit_cache_path(state_code, audit_year)
@@ -590,6 +597,7 @@ server <- function(input, output, session) {
             res %>%
               filter(observation_count > 0) %>%
               transmute(
+                state_code     = .env$state_code,
                 county_code    = as.character(county_code),
                 site_number    = as.character(site_number),
                 parameter_code = as.character(parameter_code),
@@ -625,7 +633,7 @@ server <- function(input, output, session) {
              !is.na(open_date),
              open_date <= as.Date(paste0(audit_year, "-12-31"))) %>%
       mutate(poc = as.character(poc)) %>%
-      anti_join(reported, by = c("county_code", "site_number", "parameter_code", "poc")) %>%
+      anti_join(reported, by = c("state_code", "county_code", "site_number", "parameter_code", "poc")) %>%
       transmute(
         state_code, county_code, site_number, parameter_code, poc,
         local_site_name, county_name, pollutant_type,
@@ -826,6 +834,7 @@ server <- function(input, output, session) {
       
       updateSliderInput(session, "year_range", min = min_yr, max = max_yr, value = new_val)
     }
+    data_store$raw_state <- state_code
     data_store$raw <- raw_data
   })
   
