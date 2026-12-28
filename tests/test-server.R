@@ -14,9 +14,30 @@
 suppressPackageStartupMessages({ library(shiny); library(jsonlite) })
 
 args    <- commandArgs(trailingOnly = TRUE)
+# With no --part, run the scenarios as PARTS separate R processes side by side
+# and add up the results. --part=2 runs one of them.
+PARTS   <- 8
+part    <- as.integer(sub("--part=", "", grep("^--part=", args, value = TRUE)))
+args    <- args[!grepl("^--part=", args)]
+if (length(part) == 0) {
+  me   <- sub("^--file=", "", grep("^--file=", commandArgs(), value = TRUE))
+  runs <- parallel::mclapply(seq_len(PARTS), mc.cores = PARTS, function(i) suppressWarnings(
+    system2(file.path(R.home("bin"), "Rscript"), c("--vanilla", shQuote(me), shQuote(args), paste0("--part=", i)),
+            stdout = TRUE, stderr = TRUE)))
+  txt <- unlist(runs)
+  cat(grep("^(PASS|FAIL) ", txt, value = TRUE), sep = "\n")
+  # A part that crashed never prints its last line
+  crashed <- PARTS - sum(grepl("^[0-9]+ passed, [0-9]+ failed", txt))
+  n_fail  <- sum(grepl("^FAIL ", txt)) + crashed
+  cat(sprintf("\n%d passed, %d failed%s\n", sum(grepl("^PASS ", txt)), n_fail,
+              if (crashed > 0) paste0(" (", crashed, " part(s) stopped early)") else ""))
+  if (crashed > 0) cat(tail(runs[[which(!sapply(runs, function(r) any(grepl("^[0-9]+ passed", r))))[1]]], 15), sep = "\n")
+  quit(status = min(n_fail, 100))
+}
 app_src <- normalizePath(if (length(args) > 0) args[1] else ".")
 stopifnot(file.exists(file.path(app_src, "app.R")))
 home_wd <- getwd()
+Sys.setenv(AMH_SYNC = "1") # downloads run in this process, so the mocks apply
 
 FAKE_EMAIL <- "fake.tester@example.com"
 FAKE_KEY   <- "FAKEkey9x2"
@@ -32,7 +53,10 @@ check <- function(id, ok, note = "") {
   cat(sprintf("%s  %-58s %s\n", if (ok) "PASS" else "FAIL", id, note))
 }
 # Run one scenario; an error inside it fails that scenario, not the script
+N_SCENARIO <- 0
 scenario <- function(id, code) {
+  N_SCENARIO <<- N_SCENARIO + 1
+  if (N_SCENARIO %% PARTS != part %% PARTS) return(invisible())
   tryCatch(code, error = function(e) check(id, FALSE, paste("error:", conditionMessage(e))))
 }
 
@@ -73,6 +97,12 @@ MOCK_MONITORS <- rbind(
       method = "INSTRUMENTAL - PULSED FLUORESCENT")
 )
 MOCK_MONITORS_AL <- mon("073", "0023", "Birmingham", "44201", state = "01", county_name = "Jefferson")
+MOCK_MONITORS_TN <- rbind(
+  mon("157", "0075", "Memphis NCORE", "44201", state = "47"), mon("157", "0021", "Frayser", "44201", state = "47"),
+  mon("157", "0021", "Frayser", "44201", state = "47", poc = "2"),
+  mon("157", "0999", "Memphis SPM", "44201", type = "SPM", state = "47"),
+  mon("001", "0101", "Oak Ridge", "44201", state = "47"))
+mock_monitors <- function(state) switch(state, "28" = MOCK_MONITORS, "47" = MOCK_MONITORS_TN, MOCK_MONITORS_AL)
 N_COUNTIES <- c("28" = 82, "01" = 67)
 
 MOCK <- new.env()
@@ -81,7 +111,8 @@ reset_mock <- function() {
   MOCK$fail_annual   <- character(0)   # parameter codes whose annualData call errors
   MOCK$fail_vintage  <- numeric(0)     # Census vintages that error
   MOCK$closed        <- character(0)   # parameter codes AQS now shows as closed
-  MOCK$calls <- list(monitors = 0, annual = 0, counties = 0)
+  MOCK$fail_dv       <- FALSE          # EPA's design value service is down
+  MOCK$calls <- list(monitors = 0, annual = 0, counties = 0, dv = 0)
   MOCK$notes <- character(0)           # every notification shown to the visitor
 }
 reset_mock()
@@ -101,7 +132,7 @@ aqs_error <- function(service) {
 aqs_monitors_by_state <- function(stateFIPS, parameter, bdate, edate, ...) {
   MOCK$calls$monitors <- MOCK$calls$monitors + 1
   if (parameter %in% MOCK$fail_monitors) aqs_error("monitors")
-  src <- if (stateFIPS == "28") MOCK_MONITORS else MOCK_MONITORS_AL
+  src <- mock_monitors(stateFIPS)
   src <- src[src$parameter_code == parameter, , drop = FALSE]
   if (parameter %in% MOCK$closed) src$close_date <- "2020-06-30"
   src
@@ -109,20 +140,44 @@ aqs_monitors_by_state <- function(stateFIPS, parameter, bdate, edate, ...) {
 aqs_annualsummary_by_state <- function(parameter, bdate, edate, stateFIPS, ...) {
   MOCK$calls$annual <- MOCK$calls$annual + 1
   if (parameter %in% MOCK$fail_annual) aqs_error("annualData")
-  src <- if (stateFIPS == "28") MOCK_MONITORS else MOCK_MONITORS_AL
+  src <- mock_monitors(stateFIPS)
   rep <- src[src$parameter_code == parameter & is.na(src$close_date) &
                !(src$parameter_code == "86101"), , drop = FALSE]
   data.frame(county_code = rep$county_code, site_number = rep$site_number,
              parameter_code = rep$parameter_code, poc = rep$poc,
-             observation_count = rep(300, nrow(rep)))
+             pollutant_standard = rep("Ozone 8-hour 2015", nrow(rep)), event_type = rep("No Events", nrow(rep)),
+             observation_count = rep(300, nrow(rep)), observation_percent = ifelse(rep$site_number == "0005", 60, 98),
+             valid_day_count = rep(240, nrow(rep)), required_day_count = rep(245, nrow(rep)),
+             validity_indicator = rep("Y", nrow(rep)), certification_indicator = rep("Certified", nrow(rep)))
 }
 aqs_counties_by_state <- function(stateFIPS, ...) {
   MOCK$calls$counties <- MOCK$calls$counties + 1
   data.frame(county_code = sprintf("%03d", seq_len(N_COUNTIES[[stateFIPS]])))
 }
-get_estimates <- function(..., vintage) {
-  if (vintage %in% MOCK$fail_vintage) stop("no such vintage")
-  data.frame(variable = "POPESTIMATE", value = 2939690)
+# Census files (state totals and metropolitan areas), named by vintage
+mock_census_csv <- function(url) {
+  v <- as.integer(sub(".*(NST-EST|cbsa-est)([0-9]{4}).*", "\\2", url))
+  if (v %in% MOCK$fail_vintage) stop("no such vintage")
+  col <- paste0("POPESTIMATE", v)
+  if (grepl("NST-EST", url)) return(setNames(data.frame(c(28, 1), c(2939690, 5100000)), c("STATE", col)))
+  setNames(data.frame(
+    CBSA = c(27140, 27140, 32820, 32820, 32820, 46180, 46180),
+    STCOU = c(NA, 28049, NA, 28033, 47157, NA, 28081),
+    NAME = c("Jackson, MS", "Hinds County, MS", "Memphis, TN-MS-AR", "DeSoto County, MS", "Shelby County, TN", "Tupelo, MS", "Lee County, MS"),
+    LSAD = c("Metropolitan Statistical Area", "County or equivalent", "Metropolitan Statistical Area", "County or equivalent",
+             "County or equivalent", "Micropolitan Statistical Area", "County or equivalent"),
+    pop = c(609847, 220000, 1341412, 197918, 910226, 133167, 83000)), c("CBSA", "STCOU", "NAME", "LSAD", col))
+}
+mock_design_values <- function(state_codes, specs, service) {
+  MOCK$calls$dv <- MOCK$calls$dv + 1
+  if (MOCK$fail_dv) stop("service down")
+  d <- data.frame(
+    standard = c("Ozone 8-hour", "Ozone 8-hour", "Ozone 8-hour", "PM2.5 annual", "PM2.5 annual", "PM2.5 annual", "Ozone 8-hour"),
+    site_id = c("280490020", "280490020", "280330002", "280490020", "280470008", "280330002", "471570075"),
+    site = c("Jackson NCore", "Jackson NCore", "Hernando", "Jackson NCore", BAD_NAME, "Hernando", "Memphis"),
+    county = "X", cbsa = "Y", year = c(2024L, 2025L, 2025L, 2025L, 2025L, 2025L, 2025L),
+    dv = c(65, 64, 69, 9.3, 8.0, 9.0, 71), valid = c(TRUE, TRUE, TRUE, TRUE, FALSE, TRUE, TRUE))
+  list(data = d[substr(d$site_id, 1, 2) %in% state_codes, ], edited = as.POSIXct("2026-12-01", tz = "UTC"))
 }
 showNotification <- function(ui, action = NULL, duration = 5, closeButton = TRUE,
                              id = NULL, type = "default", session = NULL) {
@@ -130,11 +185,11 @@ showNotification <- function(ui, action = NULL, duration = 5, closeButton = TRUE
   MOCK$notes <- c(MOCK$notes, note); ALL_NOTES <<- c(ALL_NOTES, note)
   invisible(id %||% "note")
 }
+removeNotification <- function(...) invisible()
 # MockShinySession has no progress, custom-message or data-object channel, so
 # stub the UI-only calls that need them
-withProgress <- function(expr, ...) expr
-incProgress  <- function(...) invisible()
 updateSelectizeInput <- function(...) invisible()
+updateSelectInput <- function(...) invisible()
 leafletProxy <- function(...) structure(list(), class = "mock_proxy")
 for (.f in c("clearMarkers", "clearMarkerClusters", "removeControl", "addLegend", "fitBounds"))
   assign(.f, function(map, ...) map)
@@ -157,6 +212,8 @@ load_app <- function(cache = list(), env_file = TRUE) {
   appenv <- new.env(parent = globalenv())
   withCallingHandlers(sys.source("app.R", envir = appenv),
                       message = function(m) { LOG <<- c(LOG, conditionMessage(m)); invokeRestart("muffleMessage") })
+  appenv$read_census_csv <- mock_census_csv
+  appenv$download_design_values <- mock_design_values
   APPENV <<- appenv
   list(dir = dir, app = shinyApp(appenv$ui, appenv$server))
 }
@@ -249,6 +306,12 @@ saved_audit <- function(run) {
   attr(x, "run") <- run; attr(x, "n_codes") <- 22
   setNames(list(x), paste0("audit_28_", AUDIT_YEAR, ".rds"))
 }
+saved_complete <- function() {
+  x <- data.frame(county_code = "049", site_number = "0020", parameter_code = "44201", poc = "1", observation_percent = 98,
+                  valid_day_count = 240, required_day_count = 245, certification_indicator = "Certified", result = "Complete")
+  attr(x, "run") <- Sys.time() - 3600; attr(x, "year") <- AUDIT_YEAR
+  setNames(list(x), paste0("complete_28_", AUDIT_YEAR, ".rds"))
+}
 scenario("Dec: failed Sync keeps the saved audit", {
   reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3 * 86400)))
   testServer(a$app, quietly({
@@ -268,9 +331,13 @@ scenario("Dec: record closed in AQS is no longer flagged after Sync", {
   }))
 })
 scenario("Dec: recent audit reused, older one re-run", {
-  reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3600)))
+  reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3600), saved_complete()))
   testServer(a$app, quietly({ start_inputs(session); session$setInputs(audit = 1) }))
   n_recent <- MOCK$calls$annual
+  # A recent audit from before v2.5 has no completeness table, so it runs again
+  reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3600)))
+  testServer(a$app, quietly({ start_inputs(session); session$setInputs(audit = 1) }))
+  check("v2.5: audit without a completeness table is re-run", MOCK$calls$annual > 0)
   reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3 * 86400)))
   testServer(a$app, quietly({ start_inputs(session); session$setInputs(audit = 1) }))
   check("Dec: recent audit reused, older one re-run", n_recent == 0 && MOCK$calls$annual > 0,
@@ -309,6 +376,117 @@ scenario("Dec: population falls back a vintage", {
     h <- processed_history()
     check("Dec: popup tag shows FRM and method year",
           any(grepl("w/VSCC (method since 2005) - FRM", h$Active_Pollutants, fixed = TRUE)))
+  }))
+})
+
+# --- 2c. v2.5: design values, minimum monitors, completeness ---------------------
+scenario("v2.5: design values vs NAAQS", {
+  a <- load_app(SEEDED); f <- APPENV$compare_dv
+  d <- data.frame(standard = c("PM2.5 annual", "PM2.5 annual", "PM2.5 24-hour", "Ozone 8-hour", "Ozone 8-hour", "CO 8-hour",
+                               "NO2 annual", "PM10 24-hour", "PM10 24-hour", "Lead 3-month", "SO2 1-hour", "Ozone 8-hour"),
+                  site_id = sprintf("%09d", 1:12), site = "s", county = "c", cbsa = "b", year = c(rep(2025L, 11), 2024L),
+                  dv = c(9.0, 9.05, 35.4, 70, 71, 9.4, 53.4, 1.04, 1.1, 0.16, 80, 90), valid = c(rep(TRUE, 10), FALSE, TRUE))
+  r <- f(d); r <- r[order(r$site_id), ]
+  check("v2.5: rounding and comparison follow each standard",
+        identical(r$result, c("At or below NAAQS", "Above NAAQS", "At or below NAAQS", "At or below NAAQS", "Above NAAQS",
+                              "At or below NAAQS", "At or below NAAQS", "At or below NAAQS", "Above NAAQS", "Above NAAQS", "Not valid")),
+        paste(r$result, collapse = ","))
+  check("v2.5: an older year is not shown as current", !"000000012" %in% r$site_id)
+  check("v2.5: periods", identical(r$period[c(1, 6, 7)], c("2023-2025", "2024-2025", "2025")), paste(r$period[c(1, 6, 7)], collapse = " "))
+})
+scenario("v2.5: Appendix D tables", {
+  a <- load_app(SEEDED); fo <- APPENV$min_ozone; fp <- APPENV$min_pm25; m <- APPENV$min_pm10
+  pops <- c(49999, 50000, 349999, 350000, 3999999, 4e6, 1e7, 10000001)
+  check("v2.5: Table D-2 (ozone)", identical(sapply(pops, fo, near = TRUE), c(0, 1, 1, 2, 2, 3, 3, 4)) &&
+                                   identical(sapply(pops, fo, near = FALSE), c(0, 0, 0, 1, 1, 1, 1, 2)))
+  pops <- c(49999, 50000, 499999, 500000, 1e6, 1000001)
+  check("v2.5: Table D-5 (PM2.5)", identical(sapply(pops, fp, near = TRUE), c(0, 1, 1, 2, 2, 3)) &&
+                                   identical(sapply(pops, fp, near = FALSE), c(0, 0, 0, 1, 1, 2)))
+  check("v2.5: Table D-4 (PM10)", identical(m(99999)[1], "0") && identical(m(1e5), c("0", "0-1", "1-2")) &&
+          identical(m(250000), c("0-1", "1-2", "3-4")) && identical(m(5e5), c("1-2", "2-4", "4-8")) && identical(m(1000001), c("2-4", "4-8", "6-10")))
+})
+scenario("v2.5: design value tab", {
+  reset_mock(); a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session)
+    check("v2.5: nothing is fetched until the tab opens", MOCK$calls$dv == 0)
+    session$setInputs(main_tab = "Design Values", dv_standard = "Ozone 8-hour", dv_site = "280490020")
+    s <- out(output, "dv_summary")
+    check("v2.5: summary names the site above the NAAQS", grepl("1 valid design value", s) && grepl("Jackson NCore \\(PM2.5 annual 9.3\\)", s), s)
+    out(output, "dv_table"); tr <- out(output, "dv_trend")
+    check("v2.5: trend draws the site and the NAAQS", grepl("Current NAAQS \\(70\\)", tr) && grepl("2022-2024: 65 ppb", tr, fixed = TRUE))
+    check("v2.5: saved for the next visit", file.exists(file.path(a$dir, "cache", "dv_28_v1.rds")))
+    session$setInputs(counties = "Desoto-none")
+    check("v2.5: filter with no match gives a message, not an error",
+grepl("No current design values", attr(try(output$dv_summary, silent = TRUE), "condition")$message))
+  }))
+})
+scenario("v2.5: filters that leave no monitors keep the session open", {
+  reset_mock(); a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session); session$setInputs(pollutants = character(0)); none <- !session$isClosed()
+    session$setInputs(pollutants = POLLS, counties = "nowhere"); nowhere <- !session$isClosed()
+    session$setInputs(counties = NULL)
+    check("v2.5: filters that leave no monitors keep the session open", none && nowhere && nrow(processed_history()) > 0)
+  }))
+})
+scenario("v2.5: design value service down, then back", {
+  reset_mock(); MOCK$fail_dv <- TRUE; a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session); session$setInputs(main_tab = "Design Values")
+    msg <- attr(try(output$dv_summary, silent = TRUE), "condition")$message
+    MOCK$fail_dv <- FALSE; session$setInputs(main_tab = "Interactive Map"); session$setInputs(main_tab = "Design Values")
+    check("v2.5: service down says so; reopening the tab retries", grepl("did not answer", msg) && nrow(data_store$dv$data) > 0, msg)
+    session$setInputs(state = "01")
+    check("v2.5: a new state never shows the old state's values", identical(data_store$dv$state, "01") && !any(grepl("^28", data_store$dv$data$site_id)))
+  }))
+})
+scenario("v2.5: minimum monitors", {
+  reset_mock(); a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session); session$setInputs(main_tab = "Minimum Monitors")
+    m <- minimums(); g <- function(ar, n) m[grepl(ar, m$area) & m$need == n, ]
+    check("v2.5: metro areas only, not micropolitan", identical(sort(unique(m$area)), c("Jackson, MS", "Memphis, TN-MS-AR")))
+    x <- g("Memphis", "Ozone")
+    check("v2.5: Memphis counts SLAMS sites in both states, once each",
+          x$counted == 3 && x$in_state == 1 && x$not_counted == 1 && x$required == "2" && x$result == "Meets minimum",
+          paste(x$counted, x$in_state, x$not_counted, x$required))
+    check("v2.5: highest design value may be in the other state", grepl("71 ppb at Memphis", x$basis), x$basis)
+    check("v2.5: Jackson ozone 1 of 2 is below the table", g("Jackson", "Ozone")$result == "Below table minimum" && g("Jackson", "PM2.5")$required == "2")
+    check("v2.5: PM10 is only tested against the low range", g("Jackson", "PM10")$required == "1-2 (low), 2-4 (medium), 4-8 (high)" &&
+            g("Jackson", "PM10")$result == "Below table minimum" && g("Jackson", "PM10")$counted == 0)
+    check("v2.5: near-road rows only at 1,000,000 or more", nrow(g("Memphis", "NO2 near-road")) == 1 && nrow(g("Jackson", "NO2 near-road")) == 0)
+    out(output, "min_summary"); out(output, "min_table")
+    check("v2.5: metro inputs saved", file.exists(file.path(a$dir, "cache", "metro_28_v1.rds")))
+  }))
+})
+scenario("v2.5: neighbor state not answering", {
+  reset_mock(); MOCK$fail_monitors <- "81102"; a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session); session$setInputs(main_tab = "Minimum Monitors")
+    check("v2.5: neighbor not answering: warned, not saved", grepl("Incomplete", out(output, "min_summary")) &&
+            !file.exists(file.path(a$dir, "cache", "metro_28_v1.rds")))
+  }))
+})
+scenario("v2.5: completeness", {
+  a <- load_app(SEEDED); S <- APPENV$summarize_completeness
+  row <- function(std, ev, pct, valid, poc = "3") data.frame(county_code = "049", site_number = "0020", parameter_code = "88101", poc = poc,
+    pollutant_standard = std, event_type = ev, observation_count = "357", observation_percent = pct, valid_day_count = "357",
+    required_day_count = "365", validity_indicator = valid, certification_indicator = "Certified")
+  r <- S(rbind(row("PM25 Annual 1997", "Events Included", "10", "N"), row("PM25 Annual 2024", "Events Excluded", "20", "N"),
+               row("PM25 Annual 2024", "Events Included", "98", "Y"), row(NA, "Events Included", "30", "N"),
+               row("PM25 Annual 2024", "No Events", "90", "N", poc = "1"), row("PM25 Annual 2024", "No Events", "74", "N", poc = "2")))
+  check("v2.5: one row per monitor, current standard, events counted",
+        identical(r$observation_percent, c(90, 74, 98)) && identical(r$result, c("Incomplete per AQS", "Below 75%", "Complete")),
+        paste(r$observation_percent, r$result, collapse = "; "))
+  reset_mock(); a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session); session$setInputs(audit = 1)
+    d <- completeness_view()
+    check("v2.5: the audit fills the completeness tab", nrow(d) == 7 && d$result[1] == "Below 75%" && d$local_site_name[1] == "Tupelo SPM ozone", nrow(d))
+    check("v2.5: completeness summary", grepl("6 of 7 monitors", out(output, "complete_summary"))); out(output, "complete_table")
+    session$setInputs(state = "01")
+    check("v2.5: completeness clears on a state change", is.null(data_store$completeness))
   }))
 })
 
@@ -464,6 +642,8 @@ scenario("#6 county cache", {
   reset_mock(); a <- load_app(SEEDED)
   for (i in 1:5) testServer(a$app, quietly(start_inputs(session)))
   check("#6 five cached visits: 1 county call", MOCK$calls$counties == 1, paste(MOCK$calls$counties, "calls"))
+})
+scenario("#6 county cache, two states", {
   reset_mock(); a <- load_app(SEEDED)
   testServer(a$app, quietly({
     start_inputs(session)
@@ -479,6 +659,8 @@ scenario("#8 footer", {
   check("#8 About footer is a card-footer, not an attribute",
         grepl("card-footer", html) && !grepl('footer="list(', html, fixed = TRUE) &&
           grepl("Developed &amp; Maintained by", html))
+  check("version shows in the header and on the About page",
+        grepl(paste0(">v", APPENV$APP_VERSION, "<"), html, fixed = TRUE) && grepl(paste0("Project Version: ", APPENV$APP_VERSION), html, fixed = TRUE))
   check("#2 About page cites 40 CFR 58.20(c)", grepl("58.20(c)", html, fixed = TRUE) && !grepl("58.20(e)", html, fixed = TRUE))
 })
 

@@ -15,12 +15,15 @@ library(DT)
 library(RAQSAPI)
 library(bsicons) # For modern icons in value boxes
 library(shinycssloaders) # For non-blocking loading spinners
-library(tidycensus) # For population-based metrics
 library(htmltools)
 library(htmlwidgets)
 
 # 1. GLOBAL CONFIGURATION
 # ------------------------------------------------------------------------------
+# Shown in the page header, the browser tab and the About page
+APP_VERSION <- "2.5"
+APP_DATE    <- "December 2026"
+
 # Load local environment variables. shinyapps.io has no server-side env vars,
 # so deploy.R ships the AQS credentials in the bundle as 'aqs.env' (.Renviron
 # format, git-ignored, written from ~/.Renviron at deploy time and deleted
@@ -42,9 +45,8 @@ if (my_email == "" || my_key == "") {
 }
 aqs_credentials(username = my_email, key = my_key)
 
-# Census: population comes from get_estimates() (see POP_VINTAGES), which reads a
-# public Census CSV. tidycensus uses CENSUS_API_KEY only for pre-2020
-# estimates, so no Census key is needed.
+# Census population and metropolitan areas come from public Census CSV files (see
+# POP_VINTAGES); no Census key is needed.
 
 # Ensure cache directory exists
 if (!dir.exists("cache")) dir.create("cache")
@@ -201,6 +203,19 @@ safe_year_seq <- function(yr) {
   seq(lo, hi)
 }
 
+# One row per monitor and year it operated in, within the charts' year range
+# (needs Date columns `open` and `close`; an unknown opening date is left out)
+monitor_years <- function(raw, years_seq) {
+  raw %>%
+    as_tibble() %>%
+    mutate(.from = pmax(year(open), min(years_seq)),
+           .to   = pmin(coalesce(year(close), max(years_seq)), max(years_seq))) %>%
+    filter(!is.na(.from), .from <= .to) %>%
+    tidyr::uncount(.to - .from + 1, .id = ".n") %>%
+    mutate(Year = as.integer(.from + .n - 1)) %>%
+    select(-.from, -.to, -.n)
+}
+
 # Visitor-facing time stamps (shinyapps.io runs in UTC)
 format_stamp <- function(x) format(x, "%Y-%m-%d %H:%M UTC", tz = "UTC")
 
@@ -268,22 +283,6 @@ prepare_raw <- function(df) {
     classify_programs()
 }
 
-# State population for the newest Census vintage that can be read. Returns
-# list(value, vintage): value 0 means Census publishes no estimate (Guam, Virgin
-# Islands), NULL means no vintage could be read.
-fetch_population <- function(state_name) {
-  for (v in POP_VINTAGES) {
-    d <- tryCatch(suppressMessages(
-      get_estimates(geography = "state", product = "population", state = state_name, vintage = v)),
-      error = function(e) NULL)
-    if (is.null(d)) next
-    val <- if ("variable" %in% names(d)) d$value[toupper(d$variable) == "POPESTIMATE"] else d$value
-    val <- val[!is.na(val)]
-    return(list(value = if (length(val) > 0) val[1] else 0, vintage = v))
-  }
-  NULL
-}
-
 # Saved reporting audit for a state, limited to records still open in the
 # metadata on screen, so a record closed in AQS after the audit is not still
 # flagged. attr "closed_since" counts the ones dropped.
@@ -301,10 +300,445 @@ load_audit <- function(state_code, raw) {
   flags
 }
 
+load_completeness <- function(state_code) {
+  path <- complete_cache_path(state_code, default_audit_year())
+  if (file.exists(path)) readRDS(path) else NULL
+}
+
+# Save a finished state download. A partial one is never saved, so it can't
+# replace good data.
+save_state <- function(state_code, res) {
+  path <- state_cache_path(state_code)
+  if (is.null(res)) res <- list(data = NULL, failed = "all")
+  has_rows <- !is.null(res$data) && nrow(res$data) > 0
+  if (has_rows) attr(res$data, "fetched") <- Sys.time()
+  if (length(res$failed) > 0) {
+    message("[aqs] state ", state_code, ": no answer for parameter(s) ", paste(res$failed, collapse = ", "))
+    if (file.exists(path)) return(list(status = "kept", failed = res$failed, data = readRDS(path)))
+    return(list(status = "partial", failed = res$failed, data = if (has_rows) res$data))
+  }
+  if (!has_rows) return(list(status = "empty", data = NULL))
+  saveRDS(res$data, path)
+  list(status = "ok", data = res$data)
+}
+
+# Compare a finished annual download with the state's monitors, and save the
+# audit and the completeness table. Any unanswered parameter would flag every
+# open monitor of that pollutant as phantom, so then nothing is saved.
+save_audit <- function(state_code, audit_year, raw, res) {
+  if (is.null(res)) res <- list(data = NULL, failed = "all")
+  if (length(res$failed) > 0) {
+    message("[aqs] audit: no answer for parameter(s) ", paste(res$failed, collapse = ", "))
+    return(list(status = "incomplete", failed = res$failed))
+  }
+  complete <- summarize_completeness(res$data)
+  # Nothing at all is an API failure, not a whole network of phantoms
+  if (is.null(complete) || nrow(complete) == 0) return(list(status = "empty"))
+
+  # Open monitors that existed during the audit year but submitted nothing
+  flags <- raw %>%
+    filter(is.na(close_date), !is.na(open_date), open_date <= as.Date(paste0(audit_year, "-12-31"))) %>%
+    mutate(poc = as.character(poc)) %>%
+    anti_join(complete, by = c("county_code", "site_number", "parameter_code", "poc")) %>%
+    transmute(
+      state_code, county_code, site_number, parameter_code, poc,
+      local_site_name, county_name, pollutant_type,
+      open_date, last_method_description, monitor_type, network_program,
+      audit_year = .env$audit_year
+    )
+  attr(flags, "run") <- Sys.time()
+  attr(flags, "n_codes") <- length(AUDIT_CODES)
+  saveRDS(flags, audit_cache_path(state_code, audit_year))
+  attr(complete, "run") <- Sys.time()
+  attr(complete, "year") <- audit_year
+  saveRDS(complete, complete_cache_path(state_code, audit_year))
+  list(status = "ok", n = nrow(flags))
+}
+
+# 1b. BACKGROUND JOBS
+# ------------------------------------------------------------------------------
+# One R process serves every visitor, so a two-minute AQS download used to freeze
+# the app for all of them. Downloads now run in two helper R processes: "aqs"
+# (one at a time, to go easy on the shared EPA API quota) and "web" (Census and
+# EPA map services, quick and no key needed). AMH_SYNC=1 runs everything in this
+# process instead; the tests use it.
+RUN_SYNC <- identical(Sys.getenv("AMH_SYNC"), "1")
+JOBS     <- new.env(parent = emptyenv()) # downloads under way, shared by all visitors
+WORKERS  <- new.env(parent = emptyenv()) # when each helper process was started
+
+start_worker <- function(profile) {
+  started <- WORKERS[[profile]]
+  # A helper that died (e.g., out of memory) is replaced
+  if (!is.null(started) && (difftime(Sys.time(), started, units = "secs") < 60 ||
+                            isTRUE(mirai::status(.compute = profile)$connections > 0))) return(invisible())
+  mirai::daemons(0, .compute = profile)
+  mirai::daemons(1, .compute = profile)
+  if (profile == "aqs") {
+    # The credentials come from the inherited environment, never from the call
+    mirai::everywhere(suppressMessages({
+      library(RAQSAPI)
+      aqs_credentials(username = Sys.getenv("AQS_EMAIL"), key = Sys.getenv("AQS_KEY"))
+    }), .compute = profile)
+  }
+  WORKERS[[profile]] <- Sys.time()
+  invisible()
+}
+worker_ready <- function(profile) tryCatch({ start_worker(profile); TRUE }, error = function(e) {
+  message("[job] the ", profile, " helper process could not start; downloading in the app itself")
+  FALSE
+})
+# Started with the app, because starting one takes a moment
+if (!RUN_SYNC) {
+  for (p in c("web", "aqs")) worker_ready(p)
+  onStop(function() for (p in ls(WORKERS)) {
+    mirai::daemons(0, .compute = p)
+    rm(list = p, envir = WORKERS)
+  })
+}
+
+# Run fn(args) in a helper process. `finish` runs once per download, whoever
+# asked for it (it saves the result); `then` runs for every visitor waiting on
+# it. A visitor asking for a download already under way joins it. fn must stand
+# alone: it sees its arguments and attached packages, nothing else in this file.
+# Error text is never shown or logged: RAQSAPI puts the AQS key in it.
+job_running <- function(key) exists(key, envir = JOBS, inherits = FALSE)
+with_job <- function(key, profile, fn, args, finish = identity, then = identity,
+                     session = getDefaultReactiveDomain()) {
+  if (RUN_SYNC || (!job_running(key) && !worker_ready(profile))) {
+    isolate(then(finish(tryCatch(do.call(fn, args), error = function(e) NULL))))
+    return(invisible())
+  }
+  if (!job_running(key)) {
+    bare <- function(x) { if (is.function(x)) environment(x) <- globalenv(); x }
+    m <- mirai::mirai(do.call(fn, args), fn = bare(fn), args = lapply(args, bare),
+                      .timeout = 20 * 60 * 1000, .compute = profile)
+    done <- function(result) {
+      if (job_running(key)) rm(list = key, envir = JOBS)
+      isolate(finish(result))
+    }
+    JOBS[[key]] <- promises::then(m, onFulfilled = done, onRejected = function(e) {
+      message("[job] ", key, " did not finish")
+      done(NULL)
+    })
+  }
+  promises::then(JOBS[[key]],
+    onFulfilled = function(result) if (!session$isClosed()) isolate(then(result)),
+    onRejected  = function(e) message("[job] ", key, ": result could not be used"))
+  invisible() # not the promise: returning it would freeze this visitor's page
+}
+
+# --- Download functions (run in a helper process) -----------------------------
+
+# Every monitor record since 1950 for a state. A code AQS did not answer for is
+# unknown, not empty, so it is listed in `failed`.
+download_monitors <- function(groups, state_code) {
+  failed <- character(0)
+  rows <- list()
+  for (p_name in names(groups)) for (p_code in groups[[p_name]]) {
+    d <- tryCatch(aqs_monitors_by_state(stateFIPS = state_code, parameter = p_code,
+                                        bdate = as.Date("1950-01-01"), edate = Sys.Date()),
+                  error = function(e) { failed <<- c(failed, p_code); NULL })
+    if (!is.null(d) && nrow(d) > 0) {
+      d <- dplyr::mutate(d, pollutant_type = p_name) # group under display name
+      rows[[length(rows) + 1]] <- dplyr::mutate(d, dplyr::across(dplyr::everything(), as.character))
+      Sys.sleep(0.1) # Respect API throttling
+    }
+  }
+  list(data = dplyr::bind_rows(rows), failed = failed)
+}
+
+# Official annual summaries: one statewide call per parameter code
+download_annual <- function(codes, state_code, audit_year) {
+  keep <- c("county_code", "site_number", "parameter_code", "poc", "pollutant_standard", "event_type",
+            "observation_count", "observation_percent", "valid_day_count", "required_day_count",
+            "validity_indicator", "certification_indicator")
+  failed <- character(0)
+  rows <- list()
+  for (p_code in codes) {
+    d <- tryCatch(aqs_annualsummary_by_state(
+      parameter = p_code, bdate = as.Date(paste0(audit_year, "-01-01")),
+      edate = as.Date(paste0(audit_year, "-12-31")), stateFIPS = state_code),
+      error = function(e) { failed <<- c(failed, p_code); NULL })
+    if (!is.null(d) && nrow(d) > 0) {
+      d <- dplyr::select(d, dplyr::any_of(keep))
+      rows[[length(rows) + 1]] <- dplyr::mutate(d, dplyr::across(dplyr::everything(), as.character))
+    }
+  }
+  list(data = dplyr::bind_rows(rows), failed = failed)
+}
+
+download_county_count <- function(state_code) {
+  d <- aqs_counties_by_state(stateFIPS = state_code)
+  if (is.null(d) || nrow(d) == 0) NULL else nrow(d)
+}
+
+read_census_csv <- function(url) utils::read.csv(url, fileEncoding = "latin1")
+
+# State population for the newest Census vintage that can be read. value 0 means
+# Census publishes no estimate (Guam, Virgin Islands); NULL means no file could
+# be read.
+download_population <- function(state_code, vintages, read_csv) {
+  for (v in vintages) {
+    d <- tryCatch(suppressWarnings(read_csv(sprintf(
+      "https://www2.census.gov/programs-surveys/popest/datasets/2020-%d/state/totals/NST-EST%d-ALLDATA.csv", v, v))),
+      error = function(e) NULL)
+    if (is.null(d)) next
+    val <- d[[paste0("POPESTIMATE", v)]][d$STATE == as.integer(state_code)]
+    return(list(value = if (length(val) > 0) val[1] else 0, vintage = v))
+  }
+  NULL
+}
+
+# EPA's published design values for some states, from the map service behind
+# https://www.epa.gov/air-trends/air-quality-design-values. One row per site,
+# standard and year; a site with several monitors keeps its valid, highest value.
+download_design_values <- function(state_codes, specs, service) {
+  read_json <- function(url) {
+    r <- jsonlite::fromJSON(url)
+    if (!is.null(r$error)) stop("map service error")
+    r
+  }
+  where <- utils::URLencode(paste0("state_code IN ('", paste(state_codes, collapse = "','"), "')"), reserved = TRUE)
+  rows <- lapply(seq_len(nrow(specs)), function(i) {
+    s <- specs[i, ]
+    pages <- list()
+    offset <- 0
+    repeat {
+      r <- read_json(paste0(service, "/", s$layer, "/query?where=", where,
+                            "&outFields=AQSID,county_name,cbsa_name,dv_year,", s$name_field, ",", s$dv_field, ",", s$valid_field,
+                            "&returnGeometry=false&orderByFields=OBJECTID&resultOffset=", offset, "&f=json"))
+      a <- r$features$attributes
+      n <- if (is.null(a)) 0 else nrow(a)
+      if (n > 0) pages[[length(pages) + 1]] <- data.frame(
+        standard = s$standard, site_id = as.character(a$AQSID),
+        site = as.character(a[[s$name_field]]), county = as.character(a$county_name),
+        cbsa = as.character(a$cbsa_name),
+        # The service stores the year as a date
+        year = as.integer(format(as.POSIXct(a$dv_year / 1000, origin = "1970-01-01", tz = "UTC"), "%Y")),
+        dv = as.numeric(a[[s$dv_field]]), valid = a[[s$valid_field]] %in% "Y")
+      if (!isTRUE(r$exceededTransferLimit) || n == 0) break
+      offset <- offset + n
+    }
+    dplyr::bind_rows(pages)
+  })
+  d <- dplyr::bind_rows(rows)
+  if (nrow(d) > 0) {
+    d <- d[!is.na(d$dv), ]
+    d <- d[order(d$standard, d$site_id, d$year, !d$valid, -d$dv), ]
+    d <- d[!duplicated(d[c("standard", "site_id", "year")]), ]
+  }
+  edited <- tryCatch(read_json(paste0(service, "/1?f=json"))$editingInfo$dataLastEditDate, error = function(e) NULL)
+  list(data = d, edited = if (is.null(edited)) NULL else as.POSIXct(edited / 1000, origin = "1970-01-01", tz = "UTC"))
+}
+
+# What Appendix D needs beyond the state itself: Census metropolitan areas that
+# touch the state and, where one crosses a state line, the other states' open
+# monitors and design values.
+download_metro_inputs <- function(state_code, vintages, specs, service, read_csv, fetch_dv) {
+  areas <- NULL
+  for (v in vintages) {
+    areas <- tryCatch(suppressWarnings(read_csv(sprintf(
+      "https://www2.census.gov/programs-surveys/popest/datasets/2020-%d/metro/totals/cbsa-est%d-alldata.csv", v, v))),
+      error = function(e) NULL)
+    if (!is.null(areas)) break
+  }
+  if (is.null(areas)) return(NULL)
+  msa <- areas[areas$LSAD == "Metropolitan Statistical Area", ]
+  cty <- areas[areas$LSAD == "County or equivalent" & areas$CBSA %in% msa$CBSA, ]
+  cty$fips <- sprintf("%05d", as.integer(cty$STCOU))
+  here <- unique(cty$CBSA[substr(cty$fips, 1, 2) == state_code])
+  metros <- data.frame(cbsa = msa$CBSA, name = msa$NAME, pop = msa[[paste0("POPESTIMATE", v)]])
+  metros <- metros[metros$cbsa %in% here, ]
+  counties <- cty[cty$CBSA %in% here, c("CBSA", "fips")]
+  names(counties)[1] <- "cbsa"
+  others <- setdiff(unique(substr(counties$fips, 1, 2)), state_code)
+
+  failed <- character(0)
+  rows <- list()
+  dv <- NULL
+  if (length(others) > 0) {
+    codes <- c("44201", "88101", "81102", if (any(metros$pop >= 1e6)) c("42602", "42101"))
+    for (s in others) for (p in codes) {
+      d <- tryCatch(aqs_monitors_by_state(stateFIPS = s, parameter = p, bdate = Sys.Date(), edate = Sys.Date()),
+                    error = function(e) { failed <<- c(failed, paste0(s, "/", p)); NULL })
+      if (!is.null(d) && nrow(d) > 0) {
+        d <- dplyr::select(d, state_code, county_code, site_number, parameter_code, poc, close_date,
+                           monitor_type, networks, local_site_name)
+        rows[[length(rows) + 1]] <- dplyr::mutate(d, dplyr::across(dplyr::everything(), as.character))
+      }
+    }
+    dv <- tryCatch(fetch_dv(others, specs, service)$data,
+                   error = function(e) { failed <<- c(failed, "design values"); NULL })
+  }
+  monitors <- dplyr::bind_rows(rows)
+  if (nrow(monitors) > 0) monitors <- monitors[paste0(monitors$state_code, monitors$county_code) %in% counties$fips, ]
+  list(metros = metros, counties = counties, vintage = v, monitors = monitors, dv = dv, failed = failed)
+}
+
+# 1c. NAAQS, DESIGN VALUES, COMPLETENESS, MINIMUM MONITORS
+# ------------------------------------------------------------------------------
+DV_SERVICE <- "https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services/Air_Quality_Design_Values_for_Criteria_Pollutants/FeatureServer"
+DV_PAGE    <- "https://www.epa.gov/air-trends/air-quality-design-values"
+
+# Primary NAAQS, in the units EPA publishes design values in. `digits`: decimals
+# the design value is rounded to before the comparison; `shown`: decimals on
+# screen. `years`: how many years a design value covers.
+NAAQS <- data.frame(
+  standard = c("Ozone 8-hour", "PM2.5 annual", "PM2.5 24-hour", "PM10 24-hour", "SO2 1-hour",
+               "NO2 1-hour", "NO2 annual", "CO 8-hour", "CO 1-hour", "Lead 3-month"),
+  level    = c(70, 9.0, 35, 1.0, 75, 100, 53, 9, 35, 0.15),
+  digits   = c(0, 1, 0, 1, 0, 0, 0, 0, 0, 2),
+  shown    = c(0, 1, 0, 1, 0, 0, 1, 1, 1, 2),
+  units    = c("ppb", "µg/m³", "µg/m³", "expected exceedances/yr", "ppb", "ppb", "ppb", "ppm", "ppm", "µg/m³"),
+  years    = c(3, 3, 3, 3, 3, 3, 1, 2, 2, 3),
+  cite     = c("40 CFR 50.19", "40 CFR 50.20", "40 CFR 50.20", "40 CFR 50.6", "40 CFR 50.17",
+               "40 CFR 50.11", "40 CFR 50.11", "40 CFR 50.8", "40 CFR 50.8", "40 CFR 50.16"),
+  # Where EPA's map service keeps it
+  layer       = c(1, 4, 3, 2, 6, 10, 9, 8, 7, 5),
+  name_field  = c("site_name", rep("local_site_name", 9)),
+  dv_field    = c("dv", "design_value", "daily_design_value", "dv_estimated_exceedances", "design_value",
+                  "design_value", "design_value", "co_8hr_2nd_max_value", "co_1hr_2nd_max_value", "design_value"),
+  valid_field = c("valid", "dv_validity_ind", "dv_validity_ind", "dv_validity_indicator", "dv_validity_indicator",
+                  "dv_validity_indicator", "dv_validity_indicator", "dv_validity_ind", "dv_validity_ind", "dv_validity_ind"),
+  stringsAsFactors = FALSE
+)
+
+# EPA rounds halves up; R's round() does not
+round_up <- function(x, digits) floor(x * 10^digits + 0.5 + 1e-9) / 10^digits
+
+# The newest design value for each site and standard, compared with the NAAQS.
+# "Newest" is EPA's latest published year, so a closed site's old value is not
+# shown as current.
+compare_dv <- function(dv) {
+  if (is.null(dv) || nrow(dv) == 0) return(NULL)
+  dv %>%
+    filter(year == max(year)) %>%
+    inner_join(select(NAAQS, standard, level, digits, shown, units, years, cite), by = "standard") %>%
+    mutate(
+      dv_round = round_up(dv, digits),
+      dv_shown = round_up(dv, shown),
+      # PM10's design value counts exceedances, so a share of the level means nothing
+      pct = if_else(standard == "PM10 24-hour", NA_real_, round(100 * dv_shown / level)),
+      period = if_else(years == 1, as.character(year), paste0(year - years + 1, "-", year)),
+      result = case_when(!valid ~ "Not valid", dv_round > level ~ "Above NAAQS", TRUE ~ "At or below NAAQS")
+    ) %>%
+    arrange(match(standard, NAAQS$standard), desc(dv_round), site_id)
+}
+
+# Files kept between visits. Design values and metro inputs are fetched again
+# after this many days; if that fails, the saved copy is still used.
+WEB_REUSE_DAYS <- 14
+dv_cache_path       <- function(state_code) file.path("cache", paste0("dv_", state_code, "_v1.rds"))
+metro_cache_path    <- function(state_code) file.path("cache", paste0("metro_", state_code, "_v1.rds"))
+complete_cache_path <- function(state_code, audit_year) file.path("cache", paste0("complete_", state_code, "_", audit_year, ".rds"))
+is_fresh <- function(x) !is.null(x$fetched) && difftime(Sys.time(), x$fetched, units = "days") < WEB_REUSE_DAYS
+
+# AQS gives one annual row per monitor, standard and event type. Keep one per
+# monitor: the current standard, with exceptional-event days counted as collected.
+CURRENT_STANDARD <- c("44201" = "Ozone 8-hour 2015", "88101" = "PM25 Annual 2024", "81102" = "PM10 24-hour 2006",
+                      "42401" = "SO2 1-hour 2010", "42602" = "NO2 1-hour 2010", "42101" = "CO 8-hour 1971",
+                      "14129" = "Lead 3-Month 2009")
+COMPLETE_PCT <- 75
+summarize_completeness <- function(annual) {
+  need <- c("pollutant_standard", "event_type", "observation_count", "observation_percent", "valid_day_count",
+            "required_day_count", "validity_indicator", "certification_indicator")
+  if (is.null(annual) || nrow(annual) == 0) return(NULL)
+  for (col in setdiff(need, names(annual))) annual[[col]] <- NA_character_
+  annual %>%
+    mutate(across(c(observation_count, observation_percent, valid_day_count, required_day_count),
+                  ~ suppressWarnings(as.numeric(.x)))) %>%
+    filter(observation_count > 0) %>%
+    arrange(county_code, site_number, parameter_code, poc,
+            !(pollutant_standard %in% CURRENT_STANDARD & pollutant_standard == CURRENT_STANDARD[parameter_code]),
+            match(event_type, c("Events Included", "No Events", "Concurred Events Excluded")),
+            desc(observation_count)) %>%
+    distinct(county_code, site_number, parameter_code, poc, .keep_all = TRUE) %>%
+    mutate(result = case_when(
+      is.na(observation_percent) ~ "Not reported",
+      observation_percent < COMPLETE_PCT ~ "Below 75%",
+      validity_indicator %in% "N" ~ "Incomplete per AQS",
+      TRUE ~ "Complete"))
+}
+
+# 40 CFR Part 58 Appendix D minimums for one metropolitan area (Tables D-2, D-4
+# and D-5; sections 4.2.1, 4.3.2 and 4.3.3). `near`: a design value at 85% or
+# more of the NAAQS. No design value counts as below 85% (the tables' footnotes).
+min_ozone <- function(pop, near) if (pop > 1e7) c(2, 4)[near + 1] else if (pop >= 4e6) c(1, 3)[near + 1] else
+  if (pop >= 350000) c(1, 2)[near + 1] else if (pop >= 50000) c(0, 1)[near + 1] else 0
+min_pm25 <- function(pop, near) if (pop > 1e6) c(2, 3)[near + 1] else if (pop >= 500000) c(1, 2)[near + 1] else
+  if (pop >= 50000) c(0, 1)[near + 1] else 0
+min_pm10 <- function(pop) if (pop > 1e6) c("2-4", "4-8", "6-10") else if (pop >= 500000) c("1-2", "2-4", "4-8") else
+  if (pop >= 250000) c("0-1", "1-2", "3-4") else if (pop >= 100000) c("0", "0-1", "1-2") else c("0", "0", "0")
+
+NEAR_NAAQS <- 0.85
+
+# One row per metropolitan area and requirement. `monitors`: open monitors here
+# and in the other states of the area; `dv`: compare_dv() rows for the same.
+# Only SLAMS count (NCore monitors are SLAMS): 40 CFR 58.20(a) leaves SPMs out.
+# Sites are counted, so collocated monitors count once.
+minimum_monitors <- function(metros, counties, monitors, dv, state_code) {
+  monitors <- monitors %>%
+    mutate(fips = paste0(state_code, county_code), site_id = paste0(fips, site_number),
+           slams = grepl("SLAMS", monitor_type), near_road = grepl("NEAR ROAD", networks),
+           label = if_else(is.na(local_site_name) | local_site_name == "", site_id, local_site_name))
+  map_dfr(seq_len(nrow(metros)), function(i) {
+    m <- metros[i, ]
+    fips <- counties$fips[counties$cbsa == m$cbsa]
+    open <- monitors %>% filter(fips %in% .env$fips)
+    top <- function(stds) {
+      d <- dv %>% filter(standard %in% stds, valid, substr(site_id, 1, 5) %in% .env$fips) %>%
+        mutate(share = dv_round / level) %>% arrange(desc(share))
+      if (nrow(d) == 0) list(near = FALSE, text = "No valid design value") else
+        list(near = d$share[1] >= NEAR_NAAQS,
+             text = paste0(d$standard[1], " ", format(d$dv_round[1]), " ", d$units[1], " at ", d$site[1],
+                           " (", round(100 * d$share[1]), "% of NAAQS)"))
+    }
+    row <- function(need, required, sites, basis, cite) {
+      used  <- sites %>% filter(slams) %>% distinct(site_id, .keep_all = TRUE)
+      extra <- sites %>% filter(!site_id %in% used$site_id) %>% distinct(site_id)
+      low <- as.numeric(sub("-.*", "", required[1]))
+      is_range <- length(required) > 1
+      verdict <- if (nrow(used) < low) "Below table minimum" else
+        if (low == 0) (if (is_range) "None required if low" else "None required") else
+        if (is_range) "Meets low range" else "Meets minimum"
+      tibble(area = m$name, pop = m$pop, need = need,
+             required = if (!is_range) as.character(required) else
+               paste0(required[1], " (low), ", required[2], " (medium), ", required[3], " (high)"),
+             counted = nrow(used), in_state = sum(substr(used$site_id, 1, 2) == state_code),
+             not_counted = nrow(extra),
+             result = verdict,
+             sites = paste(sort(used$label), collapse = "; "), basis = basis, cite = cite)
+    }
+    oz <- top("Ozone 8-hour")
+    pm <- top(c("PM2.5 annual", "PM2.5 24-hour"))
+    p  <- function(code) open %>% filter(parameter_code == code)
+    bind_rows(
+      row("Ozone", min_ozone(m$pop, oz$near), p("44201"), oz$text, "App. D 4.1, Table D-2"),
+      row("PM2.5", min_pm25(m$pop, pm$near), p("88101"), pm$text, "App. D 4.7.1, Table D-5"),
+      if (m$pop >= 100000) row("PM10", min_pm10(m$pop), p("81102"),
+                               "Depends on measured PM10: low is under 80% of the NAAQS, high is 20% or more over it",
+                               "App. D 4.6, Table D-4"),
+      if (m$pop >= 1e6) row("NO2 near-road", if (m$pop >= 2.5e6) 2 else 1, p("42602") %>% filter(near_road),
+                            "Population of 1,000,000 or more (two from 2,500,000, or with a road of 250,000 or more vehicles a day)",
+                            "App. D 4.3.2"),
+      if (m$pop >= 1e6) row("NO2 area-wide", 1, p("42602") %>% filter(!near_road),
+                            "Population of 1,000,000 or more", "App. D 4.3.3"),
+      if (m$pop >= 1e6) row("CO near-road", 1, p("42101") %>% filter(near_road),
+                            "Population of 1,000,000 or more", "App. D 4.2.1")
+    )
+  })
+}
+
 # 2. UI DEFINITION
 # ------------------------------------------------------------------------------
 ui <- page_sidebar(
-  title = "Air Monitoring Network History",
+  # Same markup bslib gives a plain-text title, plus the version
+  title = h1(class = "bslib-page-title navbar-brand", "Air Monitoring Network History",
+             span(paste0("v", APP_VERSION), style = "font-size: 0.75em; opacity: 0.85; margin-left: 0.3em;")),
+  window_title = paste0("Air Monitoring Network History v", APP_VERSION),
+  # The page scrolls as a whole; filling the window squeezed long tabs into a
+  # small scrolling box
+  fillable = FALSE,
   theme = bs_theme(version = 5, bootswatch = "flatly", primary = "#2c3e50"),
 
   # Three boxes side by side leave little room on a laptop-width window, where
@@ -316,7 +750,9 @@ ui <- page_sidebar(
       .bslib-value-box .value-box-area { padding: 0.75rem 1rem !important; }
       .bslib-value-box .value-box-value { font-size: 1.35rem !important; }
       .bslib-value-box .value-box-value .box-note { font-size: 0.8rem !important; }
-    }"))),
+    }
+    .bslib-grid + .bslib-card { margin-top: 1rem; }
+    .nav-pills .nav-link { padding: 0.4rem 0.8rem; }"))),
   
   sidebar = sidebar(
     title = "Controls",
@@ -344,7 +780,7 @@ ui <- page_sidebar(
     uiOutput("data_age"),
     helpText("Switching states may trigger a download if no local cache is found. Sync is limited to once per state every 10 minutes to conserve EPA API quota."),
     actionButton("audit", "Audit AQS Data Reporting", class = "btn-warning btn-sm"),
-    helpText("Cross-checks open monitors for the listed pollutants against submitted AQS annual data and flags records that reported nothing (takes ~2 minutes). An audit less than a day old is shown again instead of re-run."),
+    helpText("Cross-checks open monitors for the listed pollutants against submitted AQS annual data and flags records that reported nothing (takes about 2 minutes, in the background). It also fills the Completeness tab. An audit less than a day old is shown again instead of re-run."),
     hr(),
     # Attribution Section
     div(style = "font-size: 0.8em; color: #7f8c8d; line-height: 1.4;",
@@ -380,7 +816,7 @@ ui <- page_sidebar(
   ),
   
   navset_card_pill(
-    title = "Network Explorer",
+    id = "main_tab",
     nav_panel("Interactive Map", 
               shinycssloaders::withSpinner(leafletOutput("map", height = "600px"))
     ),
@@ -393,8 +829,48 @@ ui <- page_sidebar(
               p(tags$small(class = "text-muted", "Note: CSV/Excel exports reflect your currently selected sidebar filters.")),
               shinycssloaders::withSpinner(DTOutput("table"))
     ),
+    nav_panel("Design Values",
+              card(
+                fill = FALSE, wrapper = function(...) card_body(..., fillable = FALSE),
+                card_header("EPA-Published Design Values vs. the Primary NAAQS"),
+                p("These are EPA's own numbers, not calculated here. They already reflect the exceptional events EPA had concurred with when it last updated them. ",
+                  tags$a(href = DV_PAGE, target = "_blank", "EPA's design value page"),
+                  " has the full reports."),
+                uiOutput("dv_summary"),
+                DTOutput("dv_table", fill = FALSE),
+                hr(),
+                h5("Trend"),
+                div(style = "display: flex; flex-wrap: wrap; gap: 1rem;",
+                    selectInput("dv_standard", "Standard:", choices = NULL),
+                    selectInput("dv_site", "Highlighted site:", choices = NULL, width = "340px")),
+                plotlyOutput("dv_trend", height = "380px"),
+                p(class = "text-muted small", "The dashed line is today's NAAQS, drawn across all years even where an older standard applied. Open circles are values EPA marks as not valid."),
+                p(class = "text-muted small", "For information only: this is not an attainment finding, and values can change after publication (late data, corrections, new exceptional-event concurrences). 'Not valid' means EPA marks the period's data as incomplete. PM10 is shown as expected exceedances per year (the standard allows 1.0). The County, CBSA and Agency filters apply here; the pollutant list does not. The 2024 secondary SO2 standard (annual, 10 ppb, 40 CFR 50.21) is not in EPA's map service.")
+              )
+    ),
+    nav_panel("Minimum Monitors",
+              card(
+                fill = FALSE, wrapper = function(...) card_body(..., fillable = FALSE),
+                card_header("Appendix D Minimum Monitoring Check"),
+                p("Compares open SLAMS sites in each metropolitan statistical area with the minimums in 40 CFR Part 58, Appendix D. Areas that cross a state line are counted whole, including the other states' sites."),
+                uiOutput("min_summary"),
+                DTOutput("min_table", fill = FALSE),
+                p(class = "text-muted small", "A screening check, not a compliance finding. EPA can approve deviations, and agencies can share a requirement by agreement (Appendix D 2(e)). SPM, industrial and non-EPA federal sites are not counted (see 40 CFR 58.20(a)) and appear under 'Other Open Sites'. PM10 minimums are ranges that depend on concentration, so only the low range is tested. Not checked: NCore, PAMS, the SO2 population-weighted emissions index (4.4.2), source-oriented lead, collocation, or anything EPA has required case by case.")
+              )
+    ),
+    nav_panel("Completeness",
+              card(
+                fill = FALSE, wrapper = function(...) card_body(..., fillable = FALSE),
+                card_header("Annual Data Completeness and Certification"),
+                p("How much of its scheduled data each monitor reported in the audit year, from the official AQS annual summaries. It comes from the same download as the Data Audit."),
+                uiOutput("complete_summary"),
+                DTOutput("complete_table", fill = FALSE),
+                p(class = "text-muted small", "'Below 75%' is the year's data percentage. 'Incomplete per AQS' means the year is at 75% or more but AQS still marks it incomplete, often because one quarter fell short. Exceptional-event days count as collected. This is one year's data; a design value has its own completeness test over its full period (40 CFR Part 50 appendices). Monitors that reported nothing are in the Data Audit tab.")
+              )
+    ),
     nav_panel("Data Audit",
               card(
+                fill = FALSE, wrapper = function(...) card_body(..., fillable = FALSE),
                 card_header("Metadata vs. Reported Data Audit"),
                 p("AQS monitor metadata and actual submitted data can drift apart: a monitor record may remain open in AQS even though no data has ever been reported for it (e.g., a channel created during instrument setup that was never intended to submit). This audit pulls the official AQS annual summaries for every parameter this app tracks and flags open monitors that reported no data in the most recent year past its May 1 certification date. Flagged monitors are also marked with 'NO DATA' in map popups and the Detailed Data table."),
                 p(class = "text-muted small", paste0(
@@ -402,7 +878,7 @@ ui <- page_sidebar(
                   paste(AUDIT_CODES, collapse = ", "),
                   "). Open records for any other code, such as individual PAHs or speciation species, are not checked.")),
                 uiOutput("audit_summary"),
-                shinycssloaders::withSpinner(DTOutput("audit_table"))
+                shinycssloaders::withSpinner(DTOutput("audit_table", fill = FALSE))
               )
     ),
     nav_panel("About & Methodology", 
@@ -434,15 +910,19 @@ ui <- page_sidebar(
                 h5("7. Reporting Audit (Metadata vs. Submitted Data)"),
                 p("The 'Audit AQS Data Reporting' tool cross-references open monitor records, for the parameter codes this app tracks, against the official AQS annual summary service. It uses the most recent year whose May 1 certification date (40 CFR 58.15) has passed. Records that submitted zero observations are flagged and marked 'NO DATA' throughout the dashboard. A flag can mean a phantom record (e.g., an instrument channel registered during deployment that never reports), but it can also mean late data, so check with the reporting agency before closing anything in AQS."),
 
+                h5("8. Design Values, Minimum Monitors and Completeness"),
+                p("Design values are EPA's published figures, read from its Air Quality Design Values map service and refreshed every two weeks; the app rounds them as each standard requires and compares them with the primary NAAQS (40 CFR Part 50). The Minimum Monitors tab applies Tables D-2, D-4 and D-5 and sections 4.2.1, 4.3.2 and 4.3.3 of 40 CFR Part 58, Appendix D to Census metropolitan areas, using the highest valid design value in each area. The Completeness tab reports each monitor's data percentage, AQS completeness indicator and certification status for the audit year."),
+
                 h5("Data Sources"),
                 tags$ul(
                   tags$li("EPA Air Quality System (AQS) API"),
+                  tags$li("EPA Air Quality Design Values (Office of Air and Radiation map service)"),
                   tags$li("US Census Bureau (Population & Geographic Reference)"),
                   tags$li("Historical AQS Metadata Archive (1950 - Present)")
                 ),
                 card_footer(
                   p("Developed & Maintained by: Rodney Cuevas, Meteorologist (MDEQ)"),
-                  p(tags$small("Project Version: 2.4 - December 2026"))
+                  p(tags$small(paste0("Project Version: ", APP_VERSION, " - ", APP_DATE)))
                 )
               )
     )
@@ -504,6 +984,7 @@ server <- function(input, output, session) {
   # Reactive values to hold the current raw data and population
   data_store <- reactiveValues(raw = NULL, raw_state = NULL, history = NULL, pop = NA, pop_vintage = NULL, trigger = 0,
                                total_counties_in_state = NULL, audit_flags = NULL,
+                               completeness = NULL, dv = NULL, metro = NULL,
                                fetched = NULL, sync_pending = NULL)
 
   # Action: Refresh Cache
@@ -521,9 +1002,8 @@ server <- function(input, output, session) {
     }
     assign(state_code, Sys.time(), envir = refresh_log)
 
-    # 1. Force Reset Memory immediately (Triggers Spinners)
-    data_store$raw <- NULL
-    data_store$pop <- NA
+    # 1. Look the population up again too. The state on screen stays until the
+    # new download replaces it.
     if (exists(state_code, envir = pop_cache_env, inherits = FALSE)) {
       rm(list = state_code, envir = pop_cache_env)
     }
@@ -536,14 +1016,12 @@ server <- function(input, output, session) {
 
     # 3. Trigger Invalidation
     data_store$trigger <- data_store$trigger + 1
-    showNotification(paste("Refreshing data for State", state_code, "..."), type = "message")
   })
   
   # Action: Audit AQS Data Reporting (metadata vs. submitted annual data)
   observeEvent(input$audit, {
     state_code <- input$state
     req(state_code %in% state_df$stateFIPS)
-    req(data_store$raw)
     # A state change and an audit click can arrive together, before the new
     # state's data is loaded. Auditing then would save one state's monitors as
     # another state's audit, for every visitor.
@@ -551,6 +1029,7 @@ server <- function(input, output, session) {
       showNotification("This state's data is still loading. Try the audit again in a moment.", type = "warning")
       return()
     }
+    req(data_store$raw)
 
     audit_year <- default_audit_year()
     audit_path <- audit_cache_path(state_code, audit_year)
@@ -559,96 +1038,51 @@ server <- function(input, output, session) {
     # An older one stays on screen until a complete new one replaces it.
     saved <- load_audit(state_code, data_store$raw)
     run <- attr(saved, "run")
-    if (!is.null(run) && difftime(Sys.time(), run, units = "hours") < AUDIT_REUSE_HOURS) {
+    if (!is.null(run) && difftime(Sys.time(), run, units = "hours") < AUDIT_REUSE_HOURS &&
+        file.exists(complete_cache_path(state_code, audit_year))) {
       data_store$audit_flags <- saved
+      data_store$completeness <- load_completeness(state_code)
       showNotification(paste0("Showing the ", audit_year, " audit run ", format_stamp(run),
                               ". It can be re-run a day after that."), type = "message")
       return()
     }
 
-    # Rate-limit audits the same way as full syncs
+    # Rate-limit audits the same way as full syncs; joining one already under
+    # way costs nothing
+    job_key   <- paste0("audit_", state_code)
     audit_key <- paste0(state_code, "_audit")
-    last_audit <- get0(audit_key, envir = refresh_log, ifnotfound = NULL)
-    if (!is.null(last_audit) && difftime(Sys.time(), last_audit, units = "mins") < 10) {
-      showNotification("An audit for this state ran less than 10 minutes ago. Please wait.", type = "warning")
-      return()
-    }
-    assign(audit_key, Sys.time(), envir = refresh_log)
-
-    codes <- AUDIT_CODES
-
-    # Pull the official annual summaries: one statewide call per parameter code.
-    # A code AQS did not answer for (HTTP error, rate limit) is unknown, not
-    # empty, so record it. Never show or log the error text: RAQSAPI puts the
-    # request URL, which carries the AQS email and key, in it.
-    reported <- NULL
-    failed <- character(0)
-    withProgress(message = paste0("Auditing ", audit_year, " AQS submissions"), value = 0, {
-      reported <- map_dfr(codes, function(p_code) {
-        incProgress(1 / length(codes), detail = paste("Parameter", p_code))
-        tryCatch({
-          res <- aqs_annualsummary_by_state(
-            parameter = p_code,
-            bdate = as.Date(paste0(audit_year, "-01-01")),
-            edate = as.Date(paste0(audit_year, "-12-31")),
-            stateFIPS = state_code
-          )
-          if (!is.null(res) && nrow(res) > 0) {
-            res %>%
-              filter(observation_count > 0) %>%
-              transmute(
-                state_code     = .env$state_code,
-                county_code    = as.character(county_code),
-                site_number    = as.character(site_number),
-                parameter_code = as.character(parameter_code),
-                poc            = as.character(poc)
-              ) %>%
-              distinct()
-          } else NULL
-        }, error = function(e) { failed <<- c(failed, p_code); NULL })
-      })
-    })
-
-    # Any unanswered parameter would flag every open monitor of that pollutant
-    # as phantom, so flag and save nothing
-    if (length(failed) > 0) {
-      message("[aqs] audit: no answer for parameter(s) ", paste(failed, collapse = ", "))
-      showNotification(paste0("Audit incomplete: AQS did not answer for parameter(s) ",
-                              paste(failed, collapse = ", "),
-                              ". Nothing was flagged or saved; try again later."),
-                       type = "error", duration = NULL)
-      return()
+    if (!job_running(job_key)) {
+      last_audit <- get0(audit_key, envir = refresh_log, ifnotfound = NULL)
+      if (!is.null(last_audit) && difftime(Sys.time(), last_audit, units = "mins") < 10) {
+        showNotification("An audit for this state ran less than 10 minutes ago. Please wait.", type = "warning")
+        return()
+      }
+      assign(audit_key, Sys.time(), envir = refresh_log)
     }
 
-    # If nothing came back at all, treat it as an API failure rather than
-    # flagging the entire network as phantom
-    if (is.null(reported) || nrow(reported) == 0) {
-      showNotification("Audit failed: no annual data returned from the AQS API. Try again later.", type = "error")
-      return()
-    }
-
-    # Open monitors that existed during the audit year but submitted nothing
-    flags <- data_store$raw %>%
-      filter(is.na(close_date),
-             !is.na(open_date),
-             open_date <= as.Date(paste0(audit_year, "-12-31"))) %>%
-      mutate(poc = as.character(poc)) %>%
-      anti_join(reported, by = c("state_code", "county_code", "site_number", "parameter_code", "poc")) %>%
-      transmute(
-        state_code, county_code, site_number, parameter_code, poc,
-        local_site_name, county_name, pollutant_type,
-        open_date, last_method_description, monitor_type, network_program,
-        audit_year = .env$audit_year
-      )
-
-    attr(flags, "run") <- Sys.time()
-    attr(flags, "n_codes") <- length(codes)
-    saveRDS(flags, audit_path)
-    data_store$audit_flags <- flags
-    showNotification(
-      paste0("Audit complete: ", nrow(flags), " open monitor record(s) reported no ", audit_year, " data."),
-      type = if (nrow(flags) > 0) "warning" else "message", duration = 10
-    )
+    raw <- data_store$raw
+    showNotification(paste0("Auditing ", audit_year, " AQS submissions. This takes a minute or two; the page stays usable."),
+                     type = "message", duration = NULL, id = "audit_job")
+    with_job(job_key, "aqs", download_annual,
+             list(codes = AUDIT_CODES, state_code = state_code, audit_year = audit_year),
+             finish = function(res) save_audit(state_code, audit_year, raw, res),
+             then = function(res) {
+               removeNotification("audit_job")
+               if (res$status == "incomplete") {
+                 showNotification(paste0("Audit incomplete: AQS did not answer for parameter(s) ",
+                                         paste(res$failed, collapse = ", "),
+                                         ". Nothing was flagged or saved; try again later."),
+                                  type = "error", duration = NULL)
+               } else if (res$status == "empty") {
+                 showNotification("Audit failed: no annual data returned from the AQS API. Try again later.", type = "error")
+               } else if (identical(data_store$raw_state, state_code)) {
+                 data_store$audit_flags  <- load_audit(state_code, data_store$raw)
+                 data_store$completeness <- load_completeness(state_code)
+                 showNotification(
+                   paste0("Audit complete: ", res$n, " open monitor record(s) reported no ", audit_year, " data."),
+                   type = if (res$n > 0) "warning" else "message", duration = 10)
+               }
+             })
   })
 
   # Audit summary line
@@ -709,118 +1143,24 @@ server <- function(input, output, session) {
              else paste0("AQS metadata downloaded ", format_stamp(fetched), "."))
   })
 
-  # Synchronized Data Fetching
-  observeEvent(list(input$state, data_store$trigger), {
-    req(input$state)
-
-    state_code <- input$state
-    # Shiny inputs are client-controlled; never build file paths from
-    # unvalidated input
-    req(state_code %in% state_df$stateFIPS)
-    state_name <- state_df$state[state_df$stateFIPS == state_code]
-    cache_path <- state_cache_path(state_code)
-
-    # Reset per-state metrics so a failed lookup can't inherit the previous
-    # state's county count
-    data_store$total_counties_in_state <- NULL
-
-    # 1. Fetch Population (from Census API with app-lifetime caching)
-    pop <- get0(state_code, envir = pop_cache_env, ifnotfound = NULL)
-    if (is.null(pop)) {
-      pop <- fetch_population(state_name)
-      if (is.null(pop)) {
-        # Not cached, so the next visit tries again
-        showNotification("Census population lookup failed. Showing site counts only.", type = "warning")
-        pop <- list(value = 0, vintage = NULL)
-      } else {
-        assign(state_code, pop, envir = pop_cache_env)
-      }
-    }
-    data_store$pop <- pop$value
-    data_store$pop_vintage <- pop$vintage
-
-    # 2. Load Monitoring Data ('Sync Latest Data' forces a download)
-    forced <- identical(data_store$sync_pending, state_code)
-    data_store$sync_pending <- NULL
-    if (file.exists(cache_path) && !forced) {
-      raw_data <- readRDS(cache_path)
-    } else {
-      message(paste("Downloading data for state:", state_code))
-      start_date <- as.Date("1950-01-01")
-      end_date   <- Sys.Date()
-
-      # A code AQS did not answer for is unknown, not empty: record it so a
-      # partial download is never cached as the state's data. Never show or
-      # log the error text (it carries the request URL with the AQS key).
-      failed <- character(0)
-
-      # Fetch monitors for each pollutant name, potentially trying multiple codes
-      raw_data <- map_dfr(names(pollutants_default), function(p_name) {
-        codes <- pollutants_default[[p_name]]
-        
-        # Iterate through codes (e.g., TSP Lead and PM10 Lead)
-        map_df(codes, function(p_code) {
-          tryCatch({
-            data <- aqs_monitors_by_state(stateFIPS = state_code, parameter = p_code, bdate = start_date, edate = end_date)
-            if (!is.null(data) && nrow(data) > 0) {
-              data$pollutant_type <- p_name # Group under display name
-              Sys.sleep(0.1) # Respect API throttling
-              return(data %>% mutate(across(everything(), as.character)))
-            }
-            return(NULL)
-          }, error = function(e) { failed <<- c(failed, p_code); return(NULL) })
-        })
-      })
-      if (!is.null(raw_data) && nrow(raw_data) > 0) attr(raw_data, "fetched") <- Sys.time()
-
-      if (length(failed) > 0) {
-        message("[aqs] state ", state_code, ": no answer for parameter(s) ", paste(failed, collapse = ", "))
-        if (file.exists(cache_path)) {
-          showNotification(paste0("Sync incomplete: AQS did not answer for parameter(s) ",
-                                  paste(failed, collapse = ", "),
-                                  ". Keeping the previously saved data; try 'Sync Latest Data' later."),
-                           type = "warning", duration = NULL)
-          raw_data <- readRDS(cache_path)
-        } else {
-          showNotification(paste0("AQS did not answer for parameter(s) ", paste(failed, collapse = ", "),
-                                  ". Showing partial data (not saved); try 'Sync Latest Data' later."),
-                           type = "warning", duration = NULL)
-          if (is.null(raw_data) || nrow(raw_data) == 0) raw_data <- NULL
-        }
-      } else if (!is.null(raw_data) && nrow(raw_data) > 0) {
-        saveRDS(raw_data, cache_path)
-      } else {
-        showNotification(paste("No monitoring data found for State", state_code), type = "warning")
-        raw_data <- NULL
-      }
-    }
+  # Put a state's monitors on screen (from the saved file or a finished download)
+  show_state <- function(state_code, raw_data) {
     data_store$fetched <- attr(raw_data, "fetched")
 
     # Convert types and classify network programs once per load
-    if (!is.null(raw_data) && nrow(raw_data) > 0) {
-      raw_data <- prepare_raw(raw_data)
-    }
+    if (!is.null(raw_data) && nrow(raw_data) > 0) raw_data <- prepare_raw(raw_data)
     data_store$audit_flags <- load_audit(state_code, raw_data)
+    data_store$completeness <- load_completeness(state_code)
 
-    # 3. Official county count for this state (True Denominator), cached per
-    # R process like population so cached visits cost no AQS call
-    n_cty <- get0(state_code, envir = county_cache_env, ifnotfound = NULL)
-    if (is.null(n_cty)) {
-      try({
-        all_counties <- aqs_counties_by_state(stateFIPS = state_code)
-        if (!is.null(all_counties) && nrow(all_counties) > 0) {
-          n_cty <- nrow(all_counties)
-          assign(state_code, n_cty, envir = county_cache_env)
-        }
-      }, silent = TRUE)
-    }
-    data_store$total_counties_in_state <- n_cty
-
-    # Update Sidebar Filters & Slider
+    # Update Sidebar Filters & Slider. A Sync of the state already on screen
+    # keeps whatever the visitor has filtered.
     if (!is.null(raw_data) && nrow(raw_data) > 0) {
-      updateSelectizeInput(session, "counties", choices = sort(unique(raw_data$county_name)), server = TRUE)
-      updateSelectizeInput(session, "cbsas", choices = sort(unique(na.omit(raw_data$cbsa_name))), server = TRUE)
-      updateSelectizeInput(session, "agencies", choices = sort(unique(na.omit(raw_data$monitoring_agency))), server = TRUE)
+      same <- identical(data_store$raw_state, state_code)
+      fill <- function(id, values) updateSelectizeInput(session, id, choices = values, server = TRUE,
+                                                        selected = if (same) intersect(input[[id]], values))
+      fill("counties", sort(unique(raw_data$county_name)))
+      fill("cbsas", sort(unique(na.omit(raw_data$cbsa_name))))
+      fill("agencies", sort(unique(na.omit(raw_data$monitoring_agency))))
 
       # Calculate Bounds
       years <- year(raw_data$open_date)
@@ -836,8 +1176,131 @@ server <- function(input, output, session) {
     }
     data_store$raw_state <- state_code
     data_store$raw <- raw_data
+  }
+
+  # A visitor may have moved to another state while a download ran
+  still_on <- function(state_code) identical(input$state, state_code)
+
+  # Synchronized Data Loading: saved data shows at once, downloads run in the
+  # background (see with_job) and fill in when they finish
+  observeEvent(list(input$state, data_store$trigger), {
+    req(input$state)
+
+    state_code <- input$state
+    # Shiny inputs are client-controlled; never build file paths from
+    # unvalidated input
+    req(state_code %in% state_df$stateFIPS)
+    state_name <- state_df$state[state_df$stateFIPS == state_code]
+    cache_path <- state_cache_path(state_code)
+
+    # Leaving a state: clear everything that belongs to it, so nothing of it
+    # can show (or be audited) under the new one
+    if (!identical(data_store$raw_state, state_code)) {
+      for (x in c("raw", "raw_state", "audit_flags", "completeness", "fetched",
+                  "total_counties_in_state", "pop_vintage")) data_store[[x]] <- NULL
+      for (x in c("dv", "metro")) if (!identical(data_store[[x]]$state, state_code)) data_store[[x]] <- NULL
+      data_store$pop <- NA
+      removeNotification("state_download")
+    }
+
+    # 1. Population and official county count (each kept for the app's lifetime)
+    pop <- get0(state_code, envir = pop_cache_env, inherits = FALSE)
+    show_pop <- function(pop) {
+      if (!still_on(state_code)) return()
+      if (is.null(pop)) {
+        # Not kept, so the next visit tries again
+        showNotification("Census population lookup failed. Showing site counts only.", type = "warning")
+        pop <- list(value = 0, vintage = NULL)
+      }
+      data_store$pop <- pop$value
+      data_store$pop_vintage <- pop$vintage
+    }
+    if (!is.null(pop)) show_pop(pop) else
+      with_job(paste0("pop_", state_code), "web", download_population,
+               list(state_code = state_code, vintages = POP_VINTAGES, read_csv = read_census_csv),
+               finish = function(pop) { if (!is.null(pop)) assign(state_code, pop, envir = pop_cache_env); pop },
+               then = show_pop)
+
+    # 2. Monitoring data ('Sync Latest Data' forces a download)
+    forced <- identical(data_store$sync_pending, state_code)
+    data_store$sync_pending <- NULL
+    if (file.exists(cache_path) && !forced) {
+      show_state(state_code, readRDS(cache_path))
+    } else {
+      message(paste("Downloading data for state:", state_code))
+      showNotification(paste0("Downloading ", state_name, " from AQS. This can take a minute or two; ",
+                              "the page stays usable and fills in when it is done."),
+                       type = "message", duration = NULL, id = "state_download")
+      with_job(paste0("state_", state_code), "aqs", download_monitors,
+               list(groups = pollutants_default, state_code = state_code),
+               finish = function(res) save_state(state_code, res),
+               then = function(res) {
+                 if (!still_on(state_code)) return()
+                 removeNotification("state_download")
+                 codes <- paste(res$failed, collapse = ", ")
+                 if (res$status == "kept") {
+                   showNotification(paste0("Sync incomplete: AQS did not answer for parameter(s) ", codes,
+                                           ". Keeping the previously saved data; try 'Sync Latest Data' later."),
+                                    type = "warning", duration = NULL)
+                 } else if (res$status == "partial") {
+                   showNotification(paste0("AQS did not answer for parameter(s) ", codes,
+                                           ". Showing partial data (not saved); try 'Sync Latest Data' later."),
+                                    type = "warning", duration = NULL)
+                 } else if (res$status == "empty") {
+                   showNotification(paste("No monitoring data found for", state_name), type = "warning")
+                 }
+                 show_state(state_code, res$data)
+               })
+    }
+
+    # 3. Official county count (True Denominator). Asked for after the monitors,
+    # which matter more, because AQS downloads run one at a time.
+    n_cty <- get0(state_code, envir = county_cache_env, inherits = FALSE)
+    if (!is.null(n_cty)) data_store$total_counties_in_state <- n_cty else
+      with_job(paste0("counties_", state_code), "aqs", download_county_count, list(state_code = state_code),
+               finish = function(n) { if (!is.null(n)) assign(state_code, n, envir = county_cache_env); n },
+               then = function(n) if (still_on(state_code)) data_store$total_counties_in_state <- n)
   })
-  
+
+  # Design values and Appendix D inputs load the first time a tab needs them
+  load_dv <- function(state_code) {
+    saved <- if (file.exists(dv_cache_path(state_code))) readRDS(dv_cache_path(state_code))
+    show <- function(res) if (still_on(state_code)) data_store$dv <- c(res %||% list(failed = TRUE), state = state_code)
+    if (is_fresh(saved)) return(show(saved))
+    with_job(paste0("dv_", state_code), "web", download_design_values,
+             list(state_codes = state_code, specs = NAAQS, service = DV_SERVICE),
+             finish = function(res) {
+               if (is.null(res)) return(saved)
+               res$fetched <- Sys.time()
+               saveRDS(res, dv_cache_path(state_code))
+               res
+             }, then = show)
+  }
+  load_metro <- function(state_code) {
+    saved <- if (file.exists(metro_cache_path(state_code))) readRDS(metro_cache_path(state_code))
+    show <- function(res) if (still_on(state_code)) data_store$metro <- c(res %||% list(failed = "all"), state = state_code)
+    if (is_fresh(saved)) return(show(saved))
+    with_job(paste0("metro_", state_code), "aqs", download_metro_inputs,
+             list(state_code = state_code, vintages = POP_VINTAGES, specs = NAAQS, service = DV_SERVICE,
+                  read_csv = read_census_csv, fetch_dv = download_design_values),
+             finish = function(res) {
+               # Missing neighbors would undercount a shared area, so an
+               # incomplete answer is shown with a warning but never saved
+               if (is.null(res) || length(res$failed) > 0) return(saved %||% res)
+               res$fetched <- Sys.time()
+               saveRDS(res, metro_cache_path(state_code))
+               res
+             }, then = show)
+  }
+  # Opening the tab again retries whatever failed last time
+  observeEvent(list(input$state, input$main_tab), {
+    state_code <- input$state
+    req(state_code %in% state_df$stateFIPS, input$main_tab %in% c("Design Values", "Minimum Monitors"))
+    needs <- function(x) !identical(x$state, state_code) || length(x$failed) > 0
+    if (needs(data_store$dv)) load_dv(state_code)
+    if (input$main_tab == "Minimum Monitors" && needs(data_store$metro)) load_metro(state_code)
+  })
+
   # UX: 'All' silently disables the program filter, so drop it as soon as a
   # specific program is selected alongside it
   observeEvent(input$programs, {
@@ -848,7 +1311,8 @@ server <- function(input, output, session) {
 
   # Refined Data Filtering (Shared across map and charts)
   filtered_raw <- reactive({
-    req(data_store$raw)
+    shiny::validate(need(!is.null(data_store$raw), if (identical(data_store$raw_state, input$state)) "No monitoring data"
+                         else "Loading from AQS..."))
     raw <- data_store$raw
     
     # 1. Primary Filters
@@ -893,7 +1357,7 @@ server <- function(input, output, session) {
           by = c("county_code", "site_number", "parameter_code", "poc")
         )
     } else {
-      sites$no_data_year <- NA_real_
+      sites$no_data_year <- rep(NA_real_, nrow(sites)) # filters can leave no rows
     }
 
     sites <- sites %>%
@@ -1025,7 +1489,6 @@ server <- function(input, output, session) {
   })
   
   output$county_coverage <- renderText({ 
-    req(data_store$raw)
     hist <- processed_history()
     shiny::validate(need(nrow(hist) > 0, "0/0"))
     
@@ -1080,7 +1543,12 @@ server <- function(input, output, session) {
   
   # Leaflet Map (Reactive Markers)
   observe({
-    req(input$state, data_store$raw)
+    req(input$state)
+    if (is.null(data_store$raw)) {
+      # Another state is loading: don't leave the last one's sites on the map
+      leafletProxy("map") %>% clearMarkers() %>% clearMarkerClusters()
+      return()
+    }
     history <- processed_history()
     
     proxy <- leafletProxy("map", data = history) %>%
@@ -1147,17 +1615,10 @@ server <- function(input, output, session) {
     # Sync with Slider Range
     years_seq <- safe_year_seq(input$year_range)
     
-    trend_data <- map_df(years_seq, function(y) {
-      y_date_start <- as_date(paste0(y, "-01-01"))
-      y_date_end   <- as_date(paste0(y, "-12-31"))
-      
-      active_count <- raw %>%
-        filter(open <= y_date_end & (is.na(close) | close >= y_date_start)) %>%
-        summarize(sites = n_distinct(paste(state_code, county_code, site_number))) %>%
-        pull(sites)
-      
-      data.frame(Year = y, Count = active_count)
-    })
+    trend_data <- monitor_years(raw, years_seq) %>%
+      group_by(Year) %>%
+      summarize(Count = n_distinct(paste(state_code, county_code, site_number)), .groups = "drop") %>%
+      tidyr::complete(Year = years_seq, fill = list(Count = 0))
     
     p <- ggplot(trend_data, aes(x = Year, y = Count)) +
       geom_line(color = "#2c3e50", linewidth = 1) +
@@ -1204,24 +1665,17 @@ server <- function(input, output, session) {
     years_seq <- safe_year_seq(input$year_range)
     
     # Calculate active monitors per year AND fill category
-    mix_data <- map_df(years_seq, function(y) {
-      y_date_start <- as_date(paste0(y, "-01-01"))
-      y_date_end   <- as_date(paste0(y, "-12-31"))
-      
-      raw %>%
-        filter(open <= y_date_end & (is.na(close) | close >= y_date_start)) %>%
-        group_by(plot_group, fill_type) %>%
-        summarize(
-          Count = n_distinct(paste(state_code, county_code, site_number)),
-          # Most common instrument for the year
-          Method = {
-            named <- instrument_name[instrument_name != ""]
-            if (length(named) > 0) names(sort(table(named), decreasing = TRUE))[1] else NA_character_
-          },
-          .groups = "drop"
-        ) %>%
-        mutate(Year = y)
-    }) %>%
+    mix_data <- monitor_years(raw, years_seq) %>%
+      group_by(Year, plot_group, fill_type) %>%
+      summarize(
+        Count = n_distinct(paste(state_code, county_code, site_number)),
+        # Most common instrument for the year
+        Method = {
+          named <- instrument_name[instrument_name != ""]
+          if (length(named) > 0) names(sort(table(named), decreasing = TRUE))[1] else NA_character_
+        },
+        .groups = "drop"
+      ) %>%
       # Data Densification: Ensure every year has a record for every category to fix Plotly sync
       tidyr::complete(Year = years_seq, 
                       tidyr::nesting(plot_group, fill_type), 
@@ -1251,6 +1705,216 @@ server <- function(input, output, session) {
       )
   })
   
+  # --- Design values, minimum monitors, completeness --------------------------
+
+  # Sites matching the County, CBSA and Agency filters; NULL when none is set.
+  # The pollutant and program filters do not apply to these three tabs.
+  sites_in_view <- reactive({
+    if (length(c(input$counties, input$cbsas, input$agencies)) == 0) return(NULL)
+    raw <- data_store$raw
+    req(raw)
+    if (length(input$counties) > 0) raw <- raw %>% filter(county_name %in% input$counties)
+    if (length(input$cbsas) > 0)    raw <- raw %>% filter(cbsa_name %in% input$cbsas)
+    if (length(input$agencies) > 0) raw <- raw %>% filter(monitoring_agency %in% input$agencies)
+    unique(paste0(raw$state_code, raw$county_code, raw$site_number))
+  })
+  dash_id <- function(id) paste(substr(id, 1, 2), substr(id, 3, 5), substr(id, 6, 9), sep = "-")
+  result_colors <- function(tbl, column, good = character(0), bad = character(0), unsure = character(0)) {
+    formatStyle(tbl, column, fontWeight = "bold",
+                backgroundColor = styleEqual(c(good, bad, unsure), rep(c("#d4efdf", "#f9d6d2", "#fdf0d0"), c(length(good), length(bad), length(unsure)))),
+                color = styleEqual(c(good, bad, unsure), rep(c("#145a32", "#78281f", "#6b4e00"), c(length(good), length(bad), length(unsure)))))
+  }
+
+  dv_ready <- reactive({
+    dv <- data_store$dv
+    shiny::validate(need(!is.null(dv), "Loading EPA's published design values..."))
+    shiny::validate(need(is.null(dv$failed), "EPA's design value service did not answer. Switch to another tab and back to try again later."))
+    shiny::validate(need(!is.null(dv$data) && nrow(dv$data) > 0, "EPA publishes no design values for this state."))
+    dv
+  })
+  dv_history <- reactive({
+    d <- dv_ready()$data
+    ids <- sites_in_view()
+    if (!is.null(ids)) d <- d %>% filter(site_id %in% ids)
+    shiny::validate(need(nrow(d) > 0, "No design values for the selected county, CBSA or agency."))
+    d
+  })
+  # "Newest year" is judged on the whole state, before the filters
+  dv_latest <- reactive({
+    d <- compare_dv(dv_ready()$data)
+    ids <- sites_in_view()
+    if (!is.null(ids)) d <- d %>% filter(site_id %in% ids)
+    shiny::validate(need(nrow(d) > 0, "No current design values for the selected county, CBSA or agency."))
+    d
+  })
+
+  output$dv_summary <- renderUI({
+    dv <- dv_ready()
+    d <- dv_latest()
+    above <- d %>% filter(result == "Above NAAQS")
+    tagList(
+      if (nrow(above) == 0) p(class = "text-success", HTML(paste0(
+        "<b>&#10003;</b> No valid ", max(d$year), " design value here is above the level of a primary NAAQS.")))
+      else p(class = "text-danger", HTML(paste0(
+        "<b>&#9888; ", nrow(above), " valid design value(s) above the level of a primary NAAQS:</b> ",
+        paste(htmlEscape(paste0(above$site, " (", above$standard, " ", format(above$dv_shown, trim = TRUE, drop0trailing = TRUE), ")")),
+              collapse = "; ")))),
+      p(class = "text-muted small", paste0(
+        "Published by EPA. Service last updated ", if (is.null(dv$edited)) "on an unknown date" else format_stamp(dv$edited),
+        "; read ", format_stamp(dv$fetched), "."))
+    )
+  })
+
+  output$dv_table <- renderDT({
+    d <- dv_latest()
+    datatable(
+      d %>% transmute(Site = site, Standard = standard, `Design Value` = dv_shown, NAAQS = level, Result = result,
+                      `% of NAAQS` = pct, Units = units, Period = period, County = county, AQS_ID = dash_id(site_id), Reference = cite),
+      rownames = FALSE, extensions = 'Buttons', class = 'display compact nowrap',
+      options = list(pageLength = 25, scrollX = TRUE, dom = 'Bfrtip', buttons = c('copy', 'csv', 'excel'))
+    ) %>% result_colors("Result", good = "At or below NAAQS", bad = "Above NAAQS", unsure = "Not valid")
+  }, server = FALSE)
+
+  # Trend controls: keep the visitor's choice when it still exists
+  observe({
+    d <- tryCatch(dv_history(), error = function(e) NULL)
+    req(d)
+    stds <- intersect(NAAQS$standard, d$standard)
+    std <- if (isTRUE(isolate(input$dv_standard) %in% stds)) isolate(input$dv_standard) else stds[1]
+    updateSelectInput(session, "dv_standard", choices = stds, selected = std)
+  })
+  observe({
+    d <- tryCatch(dv_history(), error = function(e) NULL)
+    req(d, input$dv_standard)
+    d <- d %>% filter(standard == input$dv_standard) %>% arrange(desc(year), desc(dv)) %>% distinct(site_id, .keep_all = TRUE)
+    ids <- setNames(d$site_id, paste0(ifelse(is.na(d$site), "Site", d$site), " (", dash_id(d$site_id), ")"))
+    pick <- if (isTRUE(isolate(input$dv_site) %in% ids)) isolate(input$dv_site) else ids[1]
+    updateSelectInput(session, "dv_site", choices = ids, selected = unname(pick))
+  })
+
+  output$dv_trend <- renderPlotly({
+    req(input$dv_standard, input$dv_site)
+    std <- NAAQS[NAAQS$standard == input$dv_standard, ]
+    req(nrow(std) == 1)
+    d <- dv_history() %>% filter(standard == std$standard) %>%
+      mutate(dv = round_up(dv, std$shown),
+             tip = paste0("<b>", htmlEscape(ifelse(is.na(site), site_id, site)), "</b><br>",
+                          if (std$years > 1) paste0(year - std$years + 1, "-"), year, ": ", format(dv, trim = TRUE, drop0trailing = TRUE),
+                          " ", std$units, ifelse(valid, "", "<br>Not valid (incomplete data)")))
+    req(input$dv_site %in% d$site_id)
+    # A gap in the years breaks the line instead of being drawn across
+    d <- d %>% tidyr::complete(year = seq(min(year), max(year)), site_id) %>% arrange(site_id, year)
+    one  <- d %>% filter(site_id == input$dv_site)
+    rest <- d %>% filter(site_id != input$dv_site)
+    name <- na.omit(one$site)[1]
+    span <- range(d$year)
+    fig <- plot_ly()
+    if (nrow(rest) > 0) fig <- fig %>%
+      add_trace(data = group_by(rest, site_id), x = ~year, y = ~dv, type = "scatter", mode = "lines+markers",
+                line = list(color = "#c3c9cf", width = 1.5), marker = list(color = "#c3c9cf", size = 5),
+                text = ~tip, hoverinfo = "text", name = "Other sites", connectgaps = FALSE)
+    fig %>%
+      add_trace(data = one, x = ~year, y = ~dv, type = "scatter", mode = "lines+markers",
+                line = list(color = "#1f6fb2", width = 2.5),
+                marker = list(color = ifelse(one$valid %in% FALSE, "#ffffff", "#1f6fb2"), size = 9,
+                              line = list(color = "#1f6fb2", width = 2)),
+                text = ~tip, hoverinfo = "text", name = if (is.na(name)) dash_id(input$dv_site) else htmlEscape(name), connectgaps = FALSE) %>%
+      add_trace(x = span + c(-0.3, 0.3), y = rep(std$level, 2), type = "scatter", mode = "lines", inherit = FALSE,
+                line = list(color = "#444444", width = 1.5, dash = "dash"), hoverinfo = "text",
+                text = paste0("Current NAAQS: ", std$level, " ", std$units), name = paste0("Current NAAQS (", std$level, ")")) %>%
+      layout(xaxis = list(title = "Last year of the design value period", dtick = 1, showgrid = FALSE),
+             yaxis = list(title = std$units, rangemode = "tozero", gridcolor = "#eceff1"),
+             legend = list(orientation = "h", x = 0, y = 1.12), hovermode = "closest", margin = list(t = 30)) %>%
+      config(displayModeBar = FALSE)
+  })
+
+  # Appendix D minimums
+  minimums <- reactive({
+    dv <- data_store$dv
+    metro <- data_store$metro
+    shiny::validate(need(!is.null(dv) && !is.null(metro) && !is.null(data_store$raw),
+                         "Loading Census metropolitan areas, design values and neighboring states' monitors (up to a few minutes the first time)..."))
+    shiny::validate(need(!is.null(metro$metros), "The Census metropolitan area file could not be read. Switch to another tab and back to try again later."))
+    # Without design values every "85% of the NAAQS" test would quietly come out low
+    shiny::validate(need(is.null(dv$failed), "EPA's design value service did not answer, and the minimums depend on it. Try again later."))
+    shiny::validate(need(nrow(metro$metros) > 0, "Census lists no metropolitan statistical area in this state, so Tables D-2, D-4 and D-5 set no minimum."))
+    cols <- c("state_code", "county_code", "site_number", "parameter_code", "monitor_type", "networks", "local_site_name")
+    monitors <- bind_rows(data_store$raw %>% as_tibble() %>% filter(is.na(close_date)) %>% select(all_of(cols)),
+                          if (!is.null(metro$monitors) && nrow(metro$monitors) > 0) metro$monitors %>% as_tibble() %>% select(all_of(cols)))
+    all_dv <- compare_dv(bind_rows(dv$data, metro$dv))
+    if (is.null(all_dv)) all_dv <- compare_dv(data.frame(standard = "Ozone 8-hour", site_id = "none", site = "", county = "", cbsa = "", year = 0, dv = 0, valid = FALSE))
+    minimum_monitors(metro$metros, metro$counties, monitors, all_dv, metro$state)
+  })
+  output$min_summary <- renderUI({
+    d <- minimums()
+    metro <- data_store$metro
+    low <- d %>% filter(result == "Below table minimum")
+    tagList(
+      if (length(metro$failed) > 0) p(class = "text-danger", HTML(
+        "<b>&#9888; Incomplete:</b> AQS or EPA did not answer for part of a neighboring state, so areas that cross the state line may be undercounted.")),
+      if (nrow(low) == 0) p(class = "text-success", HTML("<b>&#10003;</b> Every metropolitan area here has at least the table minimum for the pollutants checked."))
+      else p(class = "text-danger", HTML(paste0("<b>&#9888; ", nrow(low), " count(s) below the table minimum:</b> ",
+        paste(htmlEscape(paste0(low$area, " ", low$need, " (", low$counted, " of ", sub(" .*", "", low$required), ")")), collapse = "; "),
+        ". Check for an EPA-approved deviation or an agreement with a neighboring agency before treating this as a gap."))),
+      p(class = "text-muted small", paste0("Census ", metro$vintage, " population estimates and county lists; open SLAMS sites in AQS; EPA design values.",
+                                           if (!is.null(metro$fetched)) paste0(" Neighboring states read ", format_stamp(metro$fetched), ".")))
+    )
+  })
+  output$min_table <- renderDT({
+    datatable(
+      minimums() %>% transmute(`Metropolitan Area` = area, Pollutant = need, Required = required, `SLAMS Sites` = counted,
+                               Result = result, `In This State` = in_state, Population = pop, `Sites Counted` = sites, `Other Open Sites` = not_counted, Basis = basis, Reference = cite),
+      rownames = FALSE, extensions = 'Buttons', class = 'display compact',
+      options = list(pageLength = 25, scrollX = TRUE, dom = 'Bfrtip', buttons = c('copy', 'csv', 'excel'))
+    ) %>% formatRound("Population", digits = 0) %>%
+      result_colors("Result", good = c("Meets minimum", "Meets low range"), bad = "Below table minimum")
+  }, server = FALSE)
+
+  # Completeness (saved by the audit)
+  completeness_view <- reactive({
+    d <- data_store$completeness
+    shiny::validate(need(!is.null(d), "No completeness data for this state yet. Click 'Audit AQS Data Reporting' in the sidebar; the audit fills this in."))
+    names_of <- data_store$raw %>% as_tibble() %>%
+      transmute(county_code, site_number, parameter_code, poc = as.character(poc), local_site_name, county_name,
+                pollutant_type, monitor_type, open_date, close_date) %>%
+      distinct(county_code, site_number, parameter_code, poc, .keep_all = TRUE)
+    yr <- attr(d, "year")
+    out <- d %>% left_join(names_of, by = c("county_code", "site_number", "parameter_code", "poc")) %>%
+      mutate(site_id = paste0(data_store$raw_state, county_code, site_number),
+             note = case_when(year(open_date) == yr ~ paste("Opened", open_date),
+                              year(close_date) == yr ~ paste("Closed", close_date), TRUE ~ ""))
+    ids <- sites_in_view()
+    if (!is.null(ids)) out <- out %>% filter(site_id %in% ids)
+    shiny::validate(need(nrow(out) > 0, "No monitors for the selected county, CBSA or agency."))
+    out %>% arrange(match(result, c("Below 75%", "Incomplete per AQS", "Not reported", "Complete")), observation_percent)
+  })
+  output$complete_summary <- renderUI({
+    d <- completeness_view()
+    full <- data_store$completeness
+    short <- sum(d$result != "Complete")
+    changed <- sum(grepl("data changed", d$certification_indicator))
+    waiting <- sum(grepl("Requested|Uncertified", d$certification_indicator))
+    tagList(
+      p(class = if (short == 0) "text-success" else if (any(d$result == "Below 75%")) "text-danger", HTML(paste0(
+        "<b>", sum(d$result == "Complete"), " of ", nrow(d), " monitors</b> were complete in ", attr(full, "year"), "."))),
+      if (changed + waiting > 0) p(HTML(paste0("<b>Certification:</b> ",
+        paste(c(if (waiting > 0) paste(waiting, "not yet concurred, denied or uncertified"),
+                if (changed > 0) paste(changed, "certified but changed since")), collapse = "; "), "."))),
+      p(class = "text-muted small", paste0("AQS annual summaries read ", format_stamp(attr(full, "run")), "."))
+    )
+  })
+  output$complete_table <- renderDT({
+    datatable(
+      completeness_view() %>%
+        transmute(Site = local_site_name, Pollutant = pollutant_type, POC = poc, `Data %` = observation_percent,
+                  Result = result, `Valid Days` = valid_day_count, `Required Days` = required_day_count,
+                  Certification = certification_indicator, Note = note, Parameter = parameter_code, Type = monitor_type,
+                  County = county_name, AQS_ID = dash_id(site_id)),
+      rownames = FALSE, extensions = 'Buttons', class = 'display compact nowrap',
+      options = list(pageLength = 25, scrollX = TRUE, dom = 'Bfrtip', buttons = c('copy', 'csv', 'excel'))
+    ) %>% result_colors("Result", good = "Complete", bad = "Below 75%", unsure = c("Incomplete per AQS", "Not reported"))
+  }, server = FALSE)
+
   # Data Table
   # server = FALSE so the copy/csv/excel/pdf buttons export ALL filtered rows,
   # not just the visible page

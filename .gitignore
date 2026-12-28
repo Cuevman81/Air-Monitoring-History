@@ -22,6 +22,9 @@ manifest.json
 # Users will generate their own cache when they run the app.
 cache/state_*.rds
 cache/audit_*.rds
+cache/complete_*.rds
+cache/dv_*.rds
+cache/metro_*.rds
 !cache/state_list.rds
 MS_Raw_Monitor_Cache.rds
 
