@@ -111,6 +111,7 @@ reset_mock <- function() {
   MOCK$fail_annual   <- character(0)   # parameter codes whose annualData call errors
   MOCK$fail_vintage  <- numeric(0)     # Census vintages that error
   MOCK$closed        <- character(0)   # parameter codes AQS now shows as closed
+  MOCK$fail_counties <- FALSE          # the county list call errors
   MOCK$fail_dv       <- FALSE          # EPA's design value service is down
   MOCK$calls <- list(monitors = 0, annual = 0, counties = 0, dv = 0)
   MOCK$notes <- character(0)           # every notification shown to the visitor
@@ -152,6 +153,7 @@ aqs_annualsummary_by_state <- function(parameter, bdate, edate, stateFIPS, ...) 
 }
 aqs_counties_by_state <- function(stateFIPS, ...) {
   MOCK$calls$counties <- MOCK$calls$counties + 1
+  if (MOCK$fail_counties) aqs_error("list/countiesByState")
   data.frame(county_code = sprintf("%03d", seq_len(N_COUNTIES[[stateFIPS]])))
 }
 # Census files (state totals and metropolitan areas), named by vintage
@@ -640,6 +642,17 @@ scenario("#2/#4/#9 main view", {
           grepl("Active Sites per Year", tp) && grepl("Active Sites", pp) && !grepl("Active Monitors", paste(tp, pp)))
     cc <- out(output, "county_coverage")
     check("county coverage uses the AQS count (82)", grepl("/82 Counties", cc), cc)
+    data_store$total_counties_in_state <- NULL; session$flushReact()
+    cc <- out(output, "county_coverage")
+    check("county coverage shows no stand-in total while loading", identical(as.character(cc), "Loading..."), cc)
+  }))
+})
+scenario("county list unavailable", {
+  reset_mock(); MOCK$fail_counties <- TRUE; a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session); cc <- out(output, "county_coverage")
+    check("county list down: a count, but no total or percentage",
+          grepl("^[0-9]+ Counties \\(state total unavailable\\)$", cc) && !session$isClosed(), cc)
   }))
 })
 

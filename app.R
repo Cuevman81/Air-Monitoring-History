@@ -1282,7 +1282,8 @@ server <- function(input, output, session) {
     if (!is.null(n_cty)) data_store$total_counties_in_state <- n_cty else
       with_job(paste0("counties_", state_code), "aqs", download_county_count, list(state_code = state_code),
                finish = function(n) { if (!is.null(n)) assign(state_code, n, envir = county_cache_env); n },
-               then = function(n) if (still_on(state_code)) data_store$total_counties_in_state <- n)
+               # NA: AQS did not answer (NULL means still loading)
+               then = function(n) if (still_on(state_code)) data_store$total_counties_in_state <- n %||% NA)
   })
 
   # Design values and Appendix D inputs load the first time a tab needs them
@@ -1518,10 +1519,13 @@ server <- function(input, output, session) {
     hist <- processed_history()
     shiny::validate(need(nrow(hist) > 0, "0/0"))
     
-    # Use the official denominator if available, else fallback to data-driven
-    total_counties <- data_store$total_counties_in_state %||% length(unique(data_store$raw$county_name))
-    
+    # Only AQS's own county count is used as the total. Counties that ever had a
+    # monitor are fewer, so using them would overstate the coverage.
+    total_counties <- data_store$total_counties_in_state
+    if (is.null(total_counties)) return("Loading...")
+
     monitored_counties <- length(unique(hist$county_name))
+    if (is.na(total_counties)) return(paste(monitored_counties, "Counties (state total unavailable)"))
     paste0(monitored_counties, "/", total_counties, " Counties (", round(monitored_counties/total_counties*100), "%)")
   })
   
