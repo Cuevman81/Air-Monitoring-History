@@ -468,6 +468,29 @@ scenario("v2.5: neighbor state not answering", {
             !file.exists(file.path(a$dir, "cache", "metro_28_v1.rds")))
   }))
 })
+scenario("v2.5: failed downloads wait before trying again", {
+  reset_mock(); MOCK$fail_monitors <- "81102"; a <- load_app(SEEDED)
+  flip <- function(session) for (i in 1:3) { session$setInputs(main_tab = "Interactive Map"); session$setInputs(main_tab = "Minimum Monitors") }
+  testServer(a$app, quietly({ start_inputs(session); flip(session) }))
+  n1 <- MOCK$calls$monitors
+  testServer(a$app, quietly({ start_inputs(session); flip(session)
+    check("v2.5: tab flips and a second visitor do not repeat a failed download",
+          MOCK$calls$monitors == n1 && n1 == 5 && grepl("Incomplete", out(output, "min_summary")), paste(n1, "then", MOCK$calls$monitors)) }))
+  MOCK$fail_monitors <- character(0); APPENV$INCOMPLETE$metro_28$at <- Sys.time() - 700
+  testServer(a$app, quietly({ start_inputs(session); flip(session)
+    check("v2.5: it is tried again after 10 minutes", MOCK$calls$monitors == 2 * n1 && !grepl("Incomplete", out(output, "min_summary"))) }))
+})
+scenario("v2.5: a partial state download is not repeated on every visit", {
+  reset_mock(); MOCK$fail_monitors <- "88101"; a <- load_app()
+  testServer(a$app, quietly(start_inputs(session))); n1 <- MOCK$calls$monitors
+  testServer(a$app, quietly({
+    start_inputs(session)
+    check("v2.5: a partial state download is not repeated on every visit",
+          MOCK$calls$monitors == n1 && nrow(data_store$raw) > 0 && any(grepl("a few minutes ago", MOCK$notes)))
+    MOCK$fail_monitors <- character(0); session$setInputs(refresh = 1)
+    check("v2.5: Sync still retries it", MOCK$calls$monitors > n1 && file.exists(file.path(a$dir, "cache", "state_28_v4.rds")))
+  }))
+})
 scenario("v2.5: completeness", {
   a <- load_app(SEEDED); S <- APPENV$summarize_completeness
   row <- function(std, ev, pct, valid, poc = "3") data.frame(county_code = "049", site_number = "0020", parameter_code = "88101", poc = poc,

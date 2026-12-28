@@ -427,6 +427,20 @@ with_job <- function(key, profile, fn, args, finish = identity, then = identity,
   invisible() # not the promise: returning it would freeze this visitor's page
 }
 
+# An incomplete AQS download is never saved to disk, so without a limit every
+# state or tab switch would start it again and spend the shared API quota. It is
+# kept here instead and shown to everyone until it is RETRY_MINS old.
+INCOMPLETE <- new.env(parent = emptyenv())
+RETRY_MINS <- 10
+keep_incomplete <- function(key, result) {
+  INCOMPLETE[[key]] <- list(at = Sys.time(), result = result)
+  result
+}
+recent_incomplete <- function(key) {
+  x <- INCOMPLETE[[key]]
+  if (!is.null(x) && difftime(Sys.time(), x$at, units = "mins") < RETRY_MINS) x else NULL
+}
+
 # --- Download functions (run in a helper process) -----------------------------
 
 # Every monitor record since 1950 for a state. A code AQS did not answer for is
@@ -1224,16 +1238,25 @@ server <- function(input, output, session) {
     # 2. Monitoring data ('Sync Latest Data' forces a download)
     forced <- identical(data_store$sync_pending, state_code)
     data_store$sync_pending <- NULL
+    job_key <- paste0("state_", state_code)
+    recent  <- if (!forced) recent_incomplete(job_key)
     if (file.exists(cache_path) && !forced) {
       show_state(state_code, readRDS(cache_path))
+    } else if (!is.null(recent)) {
+      showNotification(paste0("AQS did not fully answer for ", state_name, " a few minutes ago. Showing what it sent; ",
+                              "use 'Sync Latest Data' to try again."), type = "warning", duration = NULL)
+      show_state(state_code, recent$result$data)
     } else {
       message(paste("Downloading data for state:", state_code))
       showNotification(paste0("Downloading ", state_name, " from AQS. This can take a minute or two; ",
                               "the page stays usable and fills in when it is done."),
                        type = "message", duration = NULL, id = "state_download")
-      with_job(paste0("state_", state_code), "aqs", download_monitors,
+      with_job(job_key, "aqs", download_monitors,
                list(groups = pollutants_default, state_code = state_code),
-               finish = function(res) save_state(state_code, res),
+               finish = function(res) {
+                 out <- save_state(state_code, res)
+                 if (out$status == "partial") keep_incomplete(job_key, out) else out
+               },
                then = function(res) {
                  if (!still_on(state_code)) return()
                  removeNotification("state_download")
@@ -1280,13 +1303,16 @@ server <- function(input, output, session) {
     saved <- if (file.exists(metro_cache_path(state_code))) readRDS(metro_cache_path(state_code))
     show <- function(res) if (still_on(state_code)) data_store$metro <- c(res %||% list(failed = "all"), state = state_code)
     if (is_fresh(saved)) return(show(saved))
-    with_job(paste0("metro_", state_code), "aqs", download_metro_inputs,
+    job_key <- paste0("metro_", state_code)
+    recent  <- recent_incomplete(job_key)
+    if (!is.null(recent)) return(show(recent$result))
+    with_job(job_key, "aqs", download_metro_inputs,
              list(state_code = state_code, vintages = POP_VINTAGES, specs = NAAQS, service = DV_SERVICE,
                   read_csv = read_census_csv, fetch_dv = download_design_values),
              finish = function(res) {
                # Missing neighbors would undercount a shared area, so an
                # incomplete answer is shown with a warning but never saved
-               if (is.null(res) || length(res$failed) > 0) return(saved %||% res)
+               if (is.null(res) || length(res$failed) > 0) return(keep_incomplete(job_key, saved %||% res))
                res$fetched <- Sys.time()
                saveRDS(res, metro_cache_path(state_code))
                res
@@ -1834,7 +1860,7 @@ server <- function(input, output, session) {
     metro <- data_store$metro
     shiny::validate(need(!is.null(dv) && !is.null(metro) && !is.null(data_store$raw),
                          "Loading Census metropolitan areas, design values and neighboring states' monitors (up to a few minutes the first time)..."))
-    shiny::validate(need(!is.null(metro$metros), "The Census metropolitan area file could not be read. Switch to another tab and back to try again later."))
+    shiny::validate(need(!is.null(metro$metros), "The Census metropolitan area file could not be read. Come back to this tab in 10 minutes to try again."))
     # Without design values every "85% of the NAAQS" test would quietly come out low
     shiny::validate(need(is.null(dv$failed), "EPA's design value service did not answer, and the minimums depend on it. Try again later."))
     shiny::validate(need(nrow(metro$metros) > 0, "Census lists no metropolitan statistical area in this state, so Tables D-2, D-4 and D-5 set no minimum."))
@@ -1851,7 +1877,7 @@ server <- function(input, output, session) {
     low <- d %>% filter(result == "Below table minimum")
     tagList(
       if (length(metro$failed) > 0) p(class = "text-danger", HTML(
-        "<b>&#9888; Incomplete:</b> AQS or EPA did not answer for part of a neighboring state, so areas that cross the state line may be undercounted.")),
+        "<b>&#9888; Incomplete:</b> AQS or EPA did not answer for part of a neighboring state, so areas that cross the state line may be undercounted. Come back to this tab in 10 minutes to try again.")),
       if (nrow(low) == 0) p(class = "text-success", HTML("<b>&#10003;</b> Every metropolitan area here has at least the table minimum for the pollutants checked."))
       else p(class = "text-danger", HTML(paste0("<b>&#9888; ", nrow(low), " count(s) below the table minimum:</b> ",
         paste(htmlEscape(paste0(low$area, " ", low$need, " (", low$counted, " of ", sub(" .*", "", low$required), ")")), collapse = "; "),
