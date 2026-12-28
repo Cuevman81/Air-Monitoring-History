@@ -21,6 +21,8 @@ home_wd <- getwd()
 FAKE_EMAIL <- "fake.tester@example.com"
 FAKE_KEY   <- "FAKEkey9x2"
 THIS_YEAR  <- as.integer(format(Sys.Date(), "%Y"))
+# Same rule as the app: last year only once its May 1 certification date is past
+AUDIT_YEAR <- THIS_YEAR - if (as.integer(format(Sys.Date(), "%m")) >= 5) 1 else 2
 
 # --- Results -----------------------------------------------------------------
 results <- data.frame(id = character(0), ok = logical(0), note = character(0))
@@ -38,11 +40,13 @@ scenario <- function(id, code) {
 mon <- function(county, site, name, param, type = "SLAMS", primary = NA,
                 open = "2000-01-01", close = NA, poc = "1",
                 method = "INSTRUMENTAL - ULTRA VIOLET ABSORPTION", state = "28",
-                county_name = "Hinds", lat = "32.3", lon = "-90.2") {
+                county_name = "Hinds", lat = "32.3", lon = "-90.2",
+                mcode = NA, mbegin = NA) {
   data.frame(
     state_code = state, county_code = county, site_number = site, parameter_code = param,
     poc = poc, open_date = open, close_date = close, measurement_scale = "NEIGHBORHOOD",
     monitoring_objective = "POPULATION EXPOSURE", last_method_description = method,
+    last_method_code = mcode, last_method_begin_date = mbegin,
     naaqs_primary_monitor = primary, monitor_type = type, networks = NA,
     monitoring_agency = "Test Agency", latitude = lat, longitude = lon, elevation = "90",
     local_site_name = name, address = "1 Test St", county_name = county_name,
@@ -54,7 +58,7 @@ BAD_NAME   <- "<img src=x onerror=alert(document.domain)>Refinery"
 BAD_METHOD <- "<b>UV</b> Photometric Analyzer"
 MOCK_MONITORS <- rbind(
   mon("049", "0020", "Jackson NCore", "44201", primary = "Y", open = "2005-01-01"),
-  mon("049", "0020", "Jackson NCore", "88101", primary = "Y", open = "1999-01-01",
+  mon("049", "0020", "Jackson NCore", "88101", primary = "Y", open = "1999-01-01", mcode = "145", mbegin = "2005-01-01",
       method = "R & P Model 2025 PM-2.5 Sequential Air Sampler w/VSCC - Gravimetric"),
   mon("049", "0020", "Jackson NCore", "86101", open = "2020-01-01",   # the one true phantom
       method = "Teledyne T640X at 16.67 LPM - Broadband spectroscopy"),
@@ -75,6 +79,8 @@ MOCK <- new.env()
 reset_mock <- function() {
   MOCK$fail_monitors <- character(0)   # parameter codes whose monitors call errors
   MOCK$fail_annual   <- character(0)   # parameter codes whose annualData call errors
+  MOCK$fail_vintage  <- numeric(0)     # Census vintages that error
+  MOCK$closed        <- character(0)   # parameter codes AQS now shows as closed
   MOCK$calls <- list(monitors = 0, annual = 0, counties = 0)
   MOCK$notes <- character(0)           # every notification shown to the visitor
 }
@@ -96,7 +102,9 @@ aqs_monitors_by_state <- function(stateFIPS, parameter, bdate, edate, ...) {
   MOCK$calls$monitors <- MOCK$calls$monitors + 1
   if (parameter %in% MOCK$fail_monitors) aqs_error("monitors")
   src <- if (stateFIPS == "28") MOCK_MONITORS else MOCK_MONITORS_AL
-  src[src$parameter_code == parameter, , drop = FALSE]
+  src <- src[src$parameter_code == parameter, , drop = FALSE]
+  if (parameter %in% MOCK$closed) src$close_date <- "2020-06-30"
+  src
 }
 aqs_annualsummary_by_state <- function(parameter, bdate, edate, stateFIPS, ...) {
   MOCK$calls$annual <- MOCK$calls$annual + 1
@@ -112,7 +120,10 @@ aqs_counties_by_state <- function(stateFIPS, ...) {
   MOCK$calls$counties <- MOCK$calls$counties + 1
   data.frame(county_code = sprintf("%03d", seq_len(N_COUNTIES[[stateFIPS]])))
 }
-get_estimates <- function(...) data.frame(variable = "POPESTIMATE", value = 2939690)
+get_estimates <- function(..., vintage) {
+  if (vintage %in% MOCK$fail_vintage) stop("no such vintage")
+  data.frame(variable = "POPESTIMATE", value = 2939690)
+}
 showNotification <- function(ui, action = NULL, duration = 5, closeButton = TRUE,
                              id = NULL, type = "default", session = NULL) {
   note <- paste0("[", type, "] ", paste(as.character(ui), collapse = " "))
@@ -156,7 +167,7 @@ as_cache <- function(df) {
   df[] <- lapply(df, as.character)
   df
 }
-SEEDED <- list("state_28_v3.rds" = as_cache(MOCK_MONITORS))
+SEEDED <- list("state_28_v4.rds" = as_cache(MOCK_MONITORS))
 
 POLLS <- c("Ozone", "PM2.5", "PM10", "SO2", "NO2", "CO", "PM10-2.5 (NCore)")
 start_inputs <- function(session, state = "28")
@@ -174,7 +185,7 @@ out <- function(output, name) {
 quietly <- function(expr) withCallingHandlers(expr, message = function(m) {
   LOG <<- c(LOG, conditionMessage(m)); invokeRestart("muffleMessage") })
 cache_rows <- function(dir, code = NULL) {
-  p <- file.path(dir, "cache", "state_28_v3.rds")
+  p <- file.path(dir, "cache", "state_28_v4.rds")
   if (!file.exists(p)) return(NA)
   d <- readRDS(p); if (is.null(code)) nrow(d) else sum(d$parameter_code == code)
 }
@@ -219,11 +230,85 @@ scenario("#1 audit, ozone call fails: nothing flagged/saved", {
 })
 scenario("#7 legacy audit file: run date not recorded", {
   reset_mock()
-  legacy <- as_cache(MOCK_MONITORS[3, ]); legacy$audit_year <- THIS_YEAR - 1
-  a <- load_app(c(SEEDED, setNames(list(legacy), paste0("audit_28_", THIS_YEAR - 1, ".rds"))))
+  legacy <- as_cache(MOCK_MONITORS[3, ]); legacy$audit_year <- AUDIT_YEAR
+  a <- load_app(c(SEEDED, setNames(list(legacy), paste0("audit_28_", AUDIT_YEAR, ".rds"))))
   testServer(a$app, quietly({
     start_inputs(session)
     check("#7 legacy audit file: run date not recorded", grepl("run date not recorded", out(output, "audit_summary")))
+  }))
+})
+
+# --- 2b. December 2026 fixes ------------------------------------------------------
+scenario("Dec: audit year waits for May 1 certification", {
+  a <- load_app(SEEDED); f <- function(d) APPENV$default_audit_year(as.Date(d))
+  check("Dec: audit year waits for May 1 certification",
+        f("2026-12-31") == 2025 && f("2027-01-02") == 2025 && f("2027-04-30") == 2025 && f("2027-05-01") == 2026)
+})
+saved_audit <- function(run) {
+  x <- as_cache(MOCK_MONITORS[3, ]); x$audit_year <- AUDIT_YEAR
+  attr(x, "run") <- run; attr(x, "n_codes") <- 22
+  setNames(list(x), paste0("audit_28_", AUDIT_YEAR, ".rds"))
+}
+scenario("Dec: failed Sync keeps the saved audit", {
+  reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3 * 86400)))
+  testServer(a$app, quietly({
+    start_inputs(session); MOCK$fail_monitors <- "88101"; session$setInputs(refresh = 1)
+    check("Dec: failed Sync keeps the saved audit",
+          identical(nrow(data_store$audit_flags), 1L) && length(Sys.glob(file.path(a$dir, "cache", "audit_28_*.rds"))) == 1)
+  }))
+})
+scenario("Dec: record closed in AQS is no longer flagged after Sync", {
+  reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3 * 86400)))
+  testServer(a$app, quietly({
+    start_inputs(session); MOCK$closed <- "86101"; session$setInputs(refresh = 1)
+    txt <- out(output, "audit_summary")
+    check("Dec: record closed in AQS is no longer flagged after Sync",
+          identical(nrow(data_store$audit_flags), 0L) && grepl("1 flagged record", txt))
+    check("Dec: clean result states its scope", grepl("record checked", txt) && grepl("Checked 22 of about 1,380", txt))
+  }))
+})
+scenario("Dec: recent audit reused, older one re-run", {
+  reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3600)))
+  testServer(a$app, quietly({ start_inputs(session); session$setInputs(audit = 1) }))
+  n_recent <- MOCK$calls$annual
+  reset_mock(); a <- load_app(c(SEEDED, saved_audit(Sys.time() - 3 * 86400)))
+  testServer(a$app, quietly({ start_inputs(session); session$setInputs(audit = 1) }))
+  check("Dec: recent audit reused, older one re-run", n_recent == 0 && MOCK$calls$annual > 0,
+        paste(n_recent, "then", MOCK$calls$annual, "calls"))
+})
+scenario("Dec: method labels and FRM/FEM", {
+  a <- load_app(SEEDED); L <- APPENV$instrument_label; M <- APPENV$method_class
+  check("Dec: AQS make and model are kept",
+        L("42101", "INSTRUMENTAL - Gas Filter Correlation Teledyne API 300 EU / T300U") == "Gas Filter Correlation Teledyne API 300 EU / T300U" &&
+        L("42401", "Instrumental - Ultraviolet Fluorescence API 100 EU") == "Ultraviolet Fluorescence API 100 EU" &&
+        L("88101", "Teledyne T640 at 5.0 LPM w/Network Data Alignment enabled - Broadband spectroscopy") == "Teledyne T640 at 5.0 LPM w/Network Data Alignment enabled")
+  check("Dec: generic and blank descriptions",
+        grepl("^UV Photometric \\(e.g.", L("44201", "INSTRUMENTAL - ULTRA VIOLET ABSORPTION")) &&
+        L("44201", "INSTRUMENTAL - CHEMILUMINESCENCE") == "Chemiluminescence" &&
+        L("88502", "PM2.5 SCC w/Correction Factor - TEOM Gravimetric 50 deg C") == "TEOM Gravimetric 50 deg C" &&
+        L("44201", " - ") == "" && L("44201", NA) == "")
+  # Expected values are what AQS sampleData reports for Jackson NCore, June 2026
+  check("Dec: FRM/FEM by code matches AQS for Jackson NCore",
+        identical(M(c("88101", "88101", "81102", "42101", "44201", "42401", "62101"),
+                    c("145", "638", "239", "593", "087", "600", NA)),
+                  c("FRM", "FEM", "FEM", "FRM", "FEM", "FEM", "")))
+})
+scenario("Dec: regulatory test", {
+  a <- load_app(SEEDED); R <- APPENV$is_regulatory
+  check("Dec: OTHER is non-regulatory unless primary; blank, EPA, TRIBAL kept",
+        identical(R(c("42602", "42602", "44201", "44201", "88101", "88502"),
+                    c("OTHER", "OTHER", NA, "EPA", "TRIBAL", "SLAMS"), c(NA, "Y", NA, NA, NA, NA)),
+                  c(FALSE, TRUE, TRUE, TRUE, TRUE, FALSE)))
+})
+scenario("Dec: population falls back a vintage", {
+  reset_mock(); MOCK$fail_vintage <- 2025; a <- load_app(SEEDED)
+  testServer(a$app, quietly({
+    start_inputs(session); ac <- out(output, "active_coverage")
+    check("Dec: population falls back a vintage", grepl("2,939,690 (2024)", ac, fixed = TRUE), "")
+    check("Dec: coverage box shows the agency count", grepl("sites, 1 agency", ac))
+    h <- processed_history()
+    check("Dec: popup tag shows FRM and method year",
+          any(grepl("w/VSCC (method since 2005) - FRM", h$Active_Pollutants, fixed = TRUE)))
   }))
 })
 
@@ -262,7 +347,7 @@ scenario("#3 Sync, all answered: cache replaced", {
   testServer(a$app, quietly({
     start_inputs(session); calls0 <- MOCK$calls$monitors
     session$setInputs(refresh = 1)
-    d <- readRDS(file.path(a$dir, "cache", "state_28_v3.rds"))
+    d <- readRDS(file.path(a$dir, "cache", "state_28_v4.rds"))
     check("#3 Sync, all answered: cache replaced",
           MOCK$calls$monitors > calls0 && nrow(d) == nrow(MOCK_MONITORS) && !is.null(attr(d, "fetched")))
   }))
@@ -306,7 +391,7 @@ scenario("#2/#4/#9 main view", {
     check("#2 non-primary SPM tagged Non-Reg", grepl("Non-Reg", gp), gp)
     check("#2 NAAQS-primary SPM not tagged Non-Reg", !grepl("Non-Reg", pp))
     check("#2 chart counts non-primary SPM as non-regulatory",
-          grepl("Non-Regulatory (88502/TEOM)", out(output, "pollutant_plot"), fixed = TRUE))
+          grepl("Non-Regulatory (SPM/88502)", out(output, "pollutant_plot"), fixed = TRUE))
 
     session$setInputs(reg_only = TRUE)
     kept <- unique(filtered_raw()$local_site_name)

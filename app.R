@@ -42,7 +42,7 @@ if (my_email == "" || my_key == "") {
 }
 aqs_credentials(username = my_email, key = my_key)
 
-# Census: population comes from get_estimates(vintage = 2023), which reads a
+# Census: population comes from get_estimates() (see POP_VINTAGES), which reads a
 # public Census CSV. tidycensus uses CENSUS_API_KEY only for pre-2020
 # estimates, so no Census key is needed.
 
@@ -60,8 +60,9 @@ pollutants_default <- list(
   "Lead"  = c("14129", "12128", "85129"), # 14129 = Pb TSP LC (2008 NAAQS design-value parameter)
   "TSP (Historical)" = "11101", # Pre-1987 particulate NAAQS; recovers 1950s-70s site history
   "NOy (NCore)" = "42600",      # Required NCore trace-level reactive nitrogen
+  "NO / NOx" = c("42601", "42603"), # NO is an NCore requirement alongside NOy
   "PM10-2.5 (NCore)" = "86101", # Required NCore coarse fraction
-  "Meteorology" = c("61103", "62101"), # Resultant wind speed / ambient temp (PAMS & NCore requirement)
+  "Meteorology" = c("61103", "61104", "62101", "62201"), # Wind speed / wind direction / temperature / RH (NCore, PAMS)
   "PAMS VOCs" = "45201",    # Using Benzene as PAMS indicator
   "Air Toxics" = "43502",   # Using Formaldehyde as Toxics indicator
   "PM Speciation" = "88403" # PM2.5 Speciation (Sulfate/etc)
@@ -69,7 +70,7 @@ pollutants_default <- list(
 
 # Bump when pollutants_default or the cache schema changes so previously
 # downloaded state caches are re-fetched instead of silently missing parameters.
-CACHE_VERSION <- "v3"
+CACHE_VERSION <- "v4"
 state_cache_path <- function(state_code) {
   file.path("cache", paste0("state_", state_code, "_", CACHE_VERSION, ".rds"))
 }
@@ -79,15 +80,115 @@ audit_cache_path <- function(state_code, audit_year) {
   file.path("cache", paste0("audit_", state_code, "_", audit_year, ".rds"))
 }
 
-# Most recent complete data year: AQS certification runs through May 1, so the
-# prior calendar year is the newest year we can fairly hold monitors to.
-default_audit_year <- function() year(Sys.Date()) - 1
+# Newest data year it is fair to hold monitors to. Annual data certification is
+# due May 1 (40 CFR 58.15), so until then last year's data may still be on its
+# way and the audit stays on the year before it.
+default_audit_year <- function(today = Sys.Date()) {
+  year(today) - if (month(today) >= 5) 1 else 2
+}
+
+# Parameter codes the app downloads and audits (a small part of AQS)
+AUDIT_CODES <- unique(unlist(pollutants_default, use.names = FALSE))
+N_AQS_CODES <- "about 1,380"
+
+# A saved audit younger than this is shown again instead of re-run
+AUDIT_REUSE_HOURS <- 24
+
+# Census estimate vintages, newest first; older ones are used only if the
+# newer file cannot be read
+POP_VINTAGES <- c(2025, 2024, 2023)
 
 # AQS monitor types (AQS "Monitor Types" code table): EPA, INDUSTRIAL,
-# NON-EPA FEDERAL, OTHER, SLAMS, SPM, TRIBAL. Types that are never regulatory
+# NON-EPA FEDERAL, OTHER, SLAMS, SPM, TRIBAL. Types that are not regulatory
 # unless AQS flags the monitor as NAAQS primary. AQS writes SPM, not
-# "SPECIAL PURPOSE" (kept for older records).
-NON_REG_MONITOR_TYPES <- "\\bSPM\\b|SPECIAL PURPOSE|NON-REGULATORY|INDUSTRIAL"
+# "SPECIAL PURPOSE" (kept for older records). A blank type (most closed,
+# historical records) is kept as regulatory because AQS does not say otherwise.
+NON_REG_MONITOR_TYPES <- "\\bSPM\\b|SPECIAL PURPOSE|NON-REGULATORY|INDUSTRIAL|\\bOTHER\\b"
+
+# The one regulatory test, shared by the filter, the tags and the chart.
+# AQS's NAAQS-primary flag wins (see 40 CFR 58.20(c) for SPM comparability);
+# 88502 is AQI-only PM2.5.
+is_regulatory <- function(parameter_code, monitor_type, naaqs_primary_monitor) {
+  primary <- !is.na(naaqs_primary_monitor) & naaqs_primary_monitor == "Y"
+  primary | (parameter_code != "88502" & !grepl(NON_REG_MONITOR_TYPES, monitor_type, ignore.case = TRUE))
+}
+
+# Parameters with a NAAQS (or, for TSP, a former one). "Non-Reg" says nothing
+# useful about a temperature sensor, so only these carry the tag.
+NAAQS_CODES <- c("44201", "88101", "88502", "81102", "42401", "42602", "42101",
+                 "14129", "12128", "85129", "11101")
+
+# FRM / FEM method codes by parameter, from the "Method Type" column of EPA's
+# AQS table "Sampling Methods for All Parameters", read 2026-12-28:
+#   https://aqs.epa.gov/aqsweb/documents/codetables/methods_all.html
+# AQS method descriptions rarely contain the words FRM or FEM. A code EPA adds
+# later simply shows no tag until it is added here.
+METHOD_TYPE_CODES <- list(
+  FRM = list(
+    "44201" = "003 004 007 014 015 016 017 020 036",
+    "88101" = "116 117 118 119 120 123 128 129 135 136 142 143 144 145 153 154 155 219 221 245 521 545",
+    "81102" = "062 063 064 065 071 073 098 124 125 126 127 130 131 132 141 162 216 231 246",
+    "42401" = "237",
+    "42602" = "021 022 025 031 034 035 037 038 040 042 074 082 083 089 090 099 104 111 121 146 152 157 163 171 186 574 590 599",
+    "42101" = "008 012 018 033 041 048 050 051 054 066 067 088 093 106 108 147 158 167 172 174 548 554 588 593 594",
+    "14129" = "813",
+    "85129" = "804 805 806 807 808 809 810 811",
+    "11101" = "091 802",
+    "86101" = "173 175 176 220 232 247"
+  ),
+  FEM = list(
+    "44201" = "019 023 047 053 055 056 078 087 091 103 105 112 134 137 148 160 161 164 165 169 187 190 199 214 215 218 222 225 227",
+    "88101" = "170 177 179 181 182 183 184 195 203 204 209 235 236 238 273 581 636 638 736 738",
+    "81102" = "076 079 081 122 150 151 156 184 193 197 198 205 208 226 239 274 639",
+    "42401" = "005 006 009 010 024 029 030 032 039 046 049 060 061 075 077 084 092 100 101 114 115 133 138 149 159 166 168 188 194 511 513 560 592 600",
+    "42602" = "102 139 200 210 212 241 243 256",
+    "14129" = "043 044 045 052 057 058 059 068 069 070 072 080 085 086 094 096 107 109 110 113 140 189 191 192 193 196 213 261 803",
+    "12128" = "043 044 045 052 057 058 059 068 069 070 072 080 085 086 094 096 107 109 110 113 140",
+    "85129" = "202 907",
+    "86101" = "178 180 185 206 207 240 275 640"
+  )
+)
+METHOD_TYPE_KEYS <- lapply(METHOD_TYPE_CODES, function(x)
+  unlist(Map(function(p, codes) paste(p, strsplit(codes, " ")[[1]]), names(x), x), use.names = FALSE))
+
+method_class <- function(parameter_code, method_code) {
+  key <- paste(parameter_code, method_code)
+  ifelse(key %in% METHOD_TYPE_KEYS$FRM, "FRM", ifelse(key %in% METHOD_TYPE_KEYS$FEM, "FEM", ""))
+}
+
+# Readable instrument name from an AQS method description, which is
+# "<sampler> - <analysis>", or "INSTRUMENTAL - <analyzer>" for gases. A make or
+# model that AQS names is always kept; the "e.g." names are only for generic
+# descriptions such as "INSTRUMENTAL - ULTRA VIOLET ABSORPTION".
+instrument_label <- function(parameter_code, description) {
+  desc <- trimws(ifelse(is.na(description), "", description))
+  desc[desc == "-"] <- ""
+  desc <- sub("^R - P ", "R & P ", desc)
+  desc <- sub("^INSTRUMENTAL-", "", desc, ignore.case = TRUE)
+  sampler  <- sub(" [-;] .*", "", desc)
+  analysis <- ifelse(grepl(" - ", desc, fixed = TRUE), sub("^.*? - ", "", desc, perl = TRUE), "")
+  gas    <- grepl("^instrumental$", sampler, ignore.case = TRUE)
+  named  <- grepl("\\b(teledyne|t?api|thermo|2b|met one|ecotech|horiba|dasibi|monitor labs|bendix|beckman|model)\\b",
+                  analysis, ignore.case = TRUE)
+  has <- function(pattern) grepl(pattern, analysis, ignore.case = TRUE)
+  tidy <- ifelse(analysis == toupper(analysis),
+                 paste0(substr(analysis, 1, 1), tolower(substring(analysis, 2))), analysis)
+  case_when(
+    desc == "" ~ "",
+    gas & analysis == "" ~ "Automated Analyzer",
+    gas & named ~ analysis,
+    gas & parameter_code == "44201" & has("ULTRA ?VIOLET|\\bUV\\b") ~ "UV Photometric (e.g., Thermo 49, API 400)",
+    gas & parameter_code == "42401" & has("FLUORESC") ~ "UV Fluorescence (e.g., Thermo 43, API 100)",
+    gas & parameter_code %in% c("42600", "42601", "42602", "42603") & has("CHEMILUMINESC") ~
+      "Chemiluminescence (e.g., Thermo 42, API 200)",
+    gas & parameter_code == "42101" & has("GAS FILTER CORRELATION") ~ "Gas Filter Correlation (e.g., Thermo 48, API 300)",
+    gas & parameter_code == "42101" & has("INFRARED|NDIR") ~ "Nondispersive Infrared (NDIR)",
+    gas ~ tidy,
+    # The part before the dash is only a size-cut inlet, so the analyzer follows it
+    grepl("^PM2\\.5 (V?SCC|WINS)", sampler, ignore.case = TRUE) & analysis != "" ~ analysis,
+    TRUE ~ sampler
+  )
+}
 
 # History charts loop once per year, so clamp the client-sent slider range to
 # the slider's own bounds (inputs are client-controlled)
@@ -106,14 +207,14 @@ format_stamp <- function(x) format(x, "%Y-%m-%d %H:%M UTC", tz = "UTC")
 # Fetch States list (Static Reference for high-reliability startup)
 state_df <- data.frame(
   state = c("Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", 
-            "Delaware", "District Of Columbia", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", 
+            "Delaware", "District Of Columbia", "Florida", "Georgia", "Guam", "Hawaii", "Idaho", "Illinois", 
             "Indiana", "Iowa", "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts", 
             "Michigan", "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", 
             "New Hampshire", "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", 
             "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Puerto Rico", "Rhode Island", 
             "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah", "Vermont", "Virgin Islands", 
             "Virginia", "Washington", "West Virginia", "Wisconsin", "Wyoming"),
-  stateFIPS = c("01", "02", "04", "05", "06", "08", "09", "10", "11", "12", "13", "15", "16", "17", 
+  stateFIPS = c("01", "02", "04", "05", "06", "08", "09", "10", "11", "12", "13", "66", "15", "16", "17", 
                 "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", 
                 "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "72", "44", "45", 
                 "46", "47", "48", "49", "50", "78", "51", "53", "54", "55", "56"),
@@ -151,8 +252,14 @@ classify_programs <- function(df) {
 # stability, but coordinates must be numeric (character min/max sorts
 # alphabetically, which inverted map bounds) and dates must be Date.
 prepare_raw <- function(df) {
+  for (col in c("last_method_code", "last_method_begin_date")) {
+    if (!col %in% names(df)) df[[col]] <- NA_character_
+  }
   df %>%
     mutate(
+      last_method_begin_date = as_date(last_method_begin_date),
+      method_type = method_class(parameter_code, last_method_code),
+      instrument_name = instrument_label(parameter_code, last_method_description),
       latitude   = suppressWarnings(as.numeric(latitude)),
       longitude  = suppressWarnings(as.numeric(longitude)),
       open_date  = as_date(open_date),
@@ -161,11 +268,55 @@ prepare_raw <- function(df) {
     classify_programs()
 }
 
+# State population for the newest Census vintage that can be read. Returns
+# list(value, vintage): value 0 means Census publishes no estimate (Guam, Virgin
+# Islands), NULL means no vintage could be read.
+fetch_population <- function(state_name) {
+  for (v in POP_VINTAGES) {
+    d <- tryCatch(suppressMessages(
+      get_estimates(geography = "state", product = "population", state = state_name, vintage = v)),
+      error = function(e) NULL)
+    if (is.null(d)) next
+    val <- if ("variable" %in% names(d)) d$value[toupper(d$variable) == "POPESTIMATE"] else d$value
+    val <- val[!is.na(val)]
+    return(list(value = if (length(val) > 0) val[1] else 0, vintage = v))
+  }
+  NULL
+}
+
+# Saved reporting audit for a state, limited to records still open in the
+# metadata on screen, so a record closed in AQS after the audit is not still
+# flagged. attr "closed_since" counts the ones dropped.
+load_audit <- function(state_code, raw) {
+  path <- audit_cache_path(state_code, default_audit_year())
+  if (is.null(raw) || !file.exists(path)) return(NULL)
+  saved <- readRDS(path)
+  open  <- raw %>% filter(is.na(close_date)) %>% mutate(poc = as.character(poc))
+  flags <- saved %>%
+    mutate(poc = as.character(poc)) %>%
+    semi_join(open, by = c("county_code", "site_number", "parameter_code", "poc"))
+  attr(flags, "run")     <- attr(saved, "run")
+  attr(flags, "n_codes") <- attr(saved, "n_codes")
+  attr(flags, "closed_since") <- nrow(saved) - nrow(flags)
+  flags
+}
+
 # 2. UI DEFINITION
 # ------------------------------------------------------------------------------
 ui <- page_sidebar(
   title = "Air Monitoring Network History",
   theme = bs_theme(version = 5, bootswatch = "flatly", primary = "#2c3e50"),
+
+  # Three boxes side by side leave little room on a laptop-width window, where
+  # they grew tall enough to hide the map: drop the icons and shrink the text
+  tags$head(tags$style(HTML("
+    @media (min-width: 576px) and (max-width: 1399px) {
+      .bslib-value-box .value-box-showcase { display: none !important; }
+      .bslib-value-box .value-box-grid { display: block !important; }
+      .bslib-value-box .value-box-area { padding: 0.75rem 1rem !important; }
+      .bslib-value-box .value-box-value { font-size: 1.35rem !important; }
+      .bslib-value-box .value-box-value .box-note { font-size: 0.8rem !important; }
+    }"))),
   
   sidebar = sidebar(
     title = "Controls",
@@ -174,12 +325,13 @@ ui <- page_sidebar(
     selectizeInput("counties", "Filter by County:", choices = NULL, multiple = TRUE, options = list(placeholder = 'All Counties')),
     selectizeInput("cbsas", "Filter by CBSA:", choices = NULL, multiple = TRUE, options = list(placeholder = 'All CBSAs')),
     selectizeInput("agencies", "Filter by Agency:", choices = NULL, multiple = TRUE, options = list(placeholder = 'All Agencies')),
+    helpText("Counts include every agency that runs monitors in the state (state, local, tribal, EPA, contractors). Pick one to see only its sites."),
     selectizeInput("programs", "Network Program Level:",
                    choices = c("All", "SLAMS", "NCORE", "PAMS", "NATTS", "CSN", "CASTNET", "SPM", "Tribal", "Industrial", "Other"),
                    selected = "All", multiple = TRUE, options = list(placeholder = 'All Programs')),
     checkboxGroupInput("pollutants", "Pollutants to Include:", 
                        choices = names(pollutants_default), 
-                       selected = c("Ozone", "PM2.5", "PM10", "SO2", "NO2", "CO")),
+                       selected = c("Ozone", "PM2.5", "PM10", "SO2", "NO2", "CO", "TSP (Historical)")),
     checkboxInput("only_active", "Only Show Active Sites", value = TRUE),
     checkboxInput("reg_only", "Regulatory Monitors Only", value = FALSE),
     hr(),
@@ -192,7 +344,7 @@ ui <- page_sidebar(
     uiOutput("data_age"),
     helpText("Switching states may trigger a download if no local cache is found. Sync is limited to once per state every 10 minutes to conserve EPA API quota."),
     actionButton("audit", "Audit AQS Data Reporting", class = "btn-warning btn-sm"),
-    helpText("Cross-checks every open monitor against submitted AQS annual data and flags records that exist in metadata but reported nothing (takes ~2 minutes)."),
+    helpText("Cross-checks open monitors for the listed pollutants against submitted AQS annual data and flags records that reported nothing (takes ~2 minutes). An audit less than a day old is shown again instead of re-run."),
     hr(),
     # Attribution Section
     div(style = "font-size: 0.8em; color: #7f8c8d; line-height: 1.4;",
@@ -244,7 +396,11 @@ ui <- page_sidebar(
     nav_panel("Data Audit",
               card(
                 card_header("Metadata vs. Reported Data Audit"),
-                p("AQS monitor metadata and actual submitted data can drift apart: a monitor record may remain open in AQS even though no data has ever been reported for it (e.g., a channel created during instrument setup that was never intended to submit). This audit pulls the official AQS annual summaries for every tracked parameter and flags open monitors that reported no data in the most recent complete year. Flagged monitors are also marked with 'NO DATA' in map popups and the Detailed Data table."),
+                p("AQS monitor metadata and actual submitted data can drift apart: a monitor record may remain open in AQS even though no data has ever been reported for it (e.g., a channel created during instrument setup that was never intended to submit). This audit pulls the official AQS annual summaries for every parameter this app tracks and flags open monitors that reported no data in the most recent year past its May 1 certification date. Flagged monitors are also marked with 'NO DATA' in map popups and the Detailed Data table."),
+                p(class = "text-muted small", paste0(
+                  "Scope: ", length(AUDIT_CODES), " of ", N_AQS_CODES, " AQS parameter codes (",
+                  paste(AUDIT_CODES, collapse = ", "),
+                  "). Open records for any other code, such as individual PAHs or speciation species, are not checked.")),
                 uiOutput("audit_summary"),
                 shinycssloaders::withSpinner(DTOutput("audit_table"))
               )
@@ -258,13 +414,13 @@ ui <- page_sidebar(
                 p("The dashboard is fully state-agnostic and scales to any US region. Upon selecting a state, the system dynamically fetches official county counts via the EPA AQS API (e.g., 82 for Mississippi) to provide accurate network coverage metrics. All technical hardware and regulatory audits are applied universally across the selected region."),
 
                 h5("2. Regulatory Hierarchy & Compliance"),
-                p("To ensure cross-state accuracy, monitors are identified using national EPA-standard metadata. A monitor is classified as 'Regulatory' if it is officially designated as SLAMS, NCORE, TRIBAL, or PAMS. The system also distinguishes between standard regulatory parameters (e.g., PM2.5 Code 88101) and AQI-only parameters (e.g., PM2.5 Code 88502/TEOMs) used primarily for public health reporting."),
+                p("To ensure cross-state accuracy, monitors are identified using national EPA-standard metadata. A monitor is treated as 'Regulatory' if AQS flags it as the NAAQS primary monitor, or if its AQS monitor type is SLAMS, TRIBAL, EPA or NON-EPA FEDERAL. Types SPM, INDUSTRIAL and OTHER are non-regulatory unless flagged NAAQS primary, and so is AQI-only PM2.5 (code 88502). AQS leaves the type blank on many closed, historical records; those are kept as regulatory and shown as 'Not recorded'. FRM and FEM tags come from EPA's AQS method code table. The system also distinguishes between standard regulatory parameters (e.g., PM2.5 Code 88101) and AQI-only parameters (e.g., PM2.5 Code 88502/TEOMs) used primarily for public health reporting."),
                 
                 h5("3. Hardware-First Instrumentation Parsing"),
-                p("Utilizing a smart-parsing engine, the dashboard identifies specific instrument models. For particulate matter, the system strips redundant EPA metadata to reveal core manufacturing hardware (e.g., Teledyne T640, Met One BAM, Thermo TEOM). For gaseous pollutants (Ozone, SO2, NO2), the system includes a technical decoder that intelligently maps legacy 'Instrumental' labels to specific instrumentation categories like UV Photometric and Chemiluminescence Analyzers."),
+                p("Utilizing a smart-parsing engine, the dashboard identifies specific instrument models. For particulate matter, the system strips redundant EPA metadata to reveal core manufacturing hardware (e.g., Teledyne T640, Met One BAM, Thermo TEOM). For gaseous pollutants (Ozone, SO2, NO2), the system includes a technical decoder that maps generic 'Instrumental' labels to instrumentation categories like UV Photometric and Chemiluminescence Analyzers. When AQS names the make and model, that name is shown as is. AQS supplies only each monitor's most recent method: popups give the year it began when that is later than the monitor's opening, and the charts apply it to all of the monitor's years."),
                 
                 h5("4. Multi-Parameter History Recovery"),
-                p("The database uses an expanded search algorithm to recover a network's history, handling 'Parameter Splits' such as Lead (matching the 2008 NAAQS design-value parameter Pb-TSP LC 14129 alongside legacy TSP STP 12128 and PM10 LC 85129) and PM2.5 (matching both Standard LC and Acceptable codes). Historical TSP (11101) is included so pre-1987 particulate sites report their true establishment dates, and NCore obligations (NOy 42600, PM10-2.5 86101) plus core meteorology (wind 61103, temperature 62101) are tracked for program audits."),
+                p("The database uses an expanded search algorithm to recover a network's history, handling 'Parameter Splits' such as Lead (matching the 2008 NAAQS design-value parameter Pb-TSP LC 14129 alongside legacy TSP STP 12128 and PM10 LC 85129) and PM2.5 (matching both Standard LC and Acceptable codes). Historical TSP (11101) is included and ticked by default so pre-1987 particulate sites report their true establishment dates; a site's dates reflect only the pollutants ticked in the sidebar. NCore obligations (NOy 42600, NO 42601, PM10-2.5 86101) plus core meteorology (wind speed 61103, wind direction 61104, temperature 62101, relative humidity 62201) are tracked for program audits."),
 
                 h5("4b. NAAQS Primary Designation"),
                 p("Each site is flagged with its official AQS 'NAAQS Primary Monitor' designation — the monitor whose data feeds design-value calculations. Consistent with 40 CFR 58.20(c), a Special Purpose Monitor carrying this designation is treated as regulatory rather than blanket-excluded. Site monitoring objectives (population exposure, highest concentration, source oriented, etc.) from 40 CFR Part 58 Appendix D are surfaced in popups and the data table."),
@@ -276,7 +432,7 @@ ui <- page_sidebar(
                 p("To support specialized air quality missions, the system incorporates 'Indicator Parameters' for high-level auditing. The 'PAMS VOC' suite leverages Benzene (45201) to identify active photochemical networks, while 'Air Toxics' uses Formaldehyde (43502) as the primary indicator for NATTS and Toxics trends stations across all 50 states."),
 
                 h5("7. Reporting Audit (Metadata vs. Submitted Data)"),
-                p("The 'Audit AQS Data Reporting' tool cross-references every open monitor record against the official AQS annual summary service for the most recent complete (certifiable) data year. Monitor records that exist in AQS metadata but submitted zero observations are flagged as likely phantom records — e.g., instrument channels registered during deployment that never report — and marked with 'NO DATA' throughout the dashboard. This directly supports AQS monitor-maintenance housekeeping ahead of Annual Network Plan submissions."),
+                p("The 'Audit AQS Data Reporting' tool cross-references open monitor records, for the parameter codes this app tracks, against the official AQS annual summary service. It uses the most recent year whose May 1 certification date (40 CFR 58.15) has passed. Records that submitted zero observations are flagged and marked 'NO DATA' throughout the dashboard. A flag can mean a phantom record (e.g., an instrument channel registered during deployment that never reports), but it can also mean late data, so check with the reporting agency before closing anything in AQS."),
 
                 h5("Data Sources"),
                 tags$ul(
@@ -286,7 +442,7 @@ ui <- page_sidebar(
                 ),
                 card_footer(
                   p("Developed & Maintained by: Rodney Cuevas, Meteorologist (MDEQ)"),
-                  p(tags$small("Project Version: 2.3 (Regulatory Audit Edition) - July 2026"))
+                  p(tags$small("Project Version: 2.4 - December 2026"))
                 )
               )
     )
@@ -325,7 +481,7 @@ server <- function(input, output, session) {
       "<table style='width: 100%; font-size: 12px; border-collapse: collapse;'>",
       "<tr><td><b>AQS ID:</b></td><td style='text-align: right;'>", sites$state_code, "-", sites$county_code, "-", sites$site_number, "</td></tr>",
       "<tr><td><b>Status:</b></td><td style='text-align: right;'>", sites$Status, "</td></tr>",
-      "<tr><td><b>Type:</b></td><td style='text-align: right;'>", htmlEscape(sites$monitor_type), "</td></tr>",
+      "<tr><td><b>Type:</b></td><td style='text-align: right;'>", htmlEscape(if_else(sites$monitor_type == "", "Not recorded", sites$monitor_type)), "</td></tr>",
       "<tr><td><b>NAAQS Primary:</b></td><td style='text-align: right;'>", sites$naaqs_primary, "</td></tr>",
       "<tr><td><b>Objective:</b></td><td style='text-align: right;'>", htmlEscape(sites$objectives), "</td></tr>",
       "<tr><td><b>Scale:</b></td><td style='text-align: right;'>", htmlEscape(sites$measurement_scale), "</td></tr>",
@@ -346,7 +502,7 @@ server <- function(input, output, session) {
   }
   
   # Reactive values to hold the current raw data and population
-  data_store <- reactiveValues(raw = NULL, history = NULL, pop = NA, trigger = 0,
+  data_store <- reactiveValues(raw = NULL, history = NULL, pop = NA, pop_vintage = NULL, trigger = 0,
                                total_counties_in_state = NULL, audit_flags = NULL,
                                fetched = NULL, sync_pending = NULL)
 
@@ -374,10 +530,9 @@ server <- function(input, output, session) {
 
     # 2. Force a fresh download. The saved monitor cache stays on disk until a
     # complete download replaces it, so a partial AQS answer can't wipe good
-    # data. Reporting audits are cleared.
+    # data. The saved reporting audit is kept too: load_audit() drops any
+    # flagged record the new metadata shows as closed.
     data_store$sync_pending <- state_code
-    unlink(Sys.glob(file.path("cache", paste0("audit_", state_code, "_*.rds"))))
-    data_store$audit_flags <- NULL
 
     # 3. Trigger Invalidation
     data_store$trigger <- data_store$trigger + 1
@@ -393,9 +548,14 @@ server <- function(input, output, session) {
     audit_year <- default_audit_year()
     audit_path <- audit_cache_path(state_code, audit_year)
 
-    if (file.exists(audit_path)) {
-      data_store$audit_flags <- readRDS(audit_path)
-      showNotification(paste0("Loaded cached ", audit_year, " audit for this state. Use 'Sync Latest Data' to force a fresh audit."), type = "message")
+    # Re-running costs one AQS call per parameter code, so reuse a recent audit.
+    # An older one stays on screen until a complete new one replaces it.
+    saved <- load_audit(state_code, data_store$raw)
+    run <- attr(saved, "run")
+    if (!is.null(run) && difftime(Sys.time(), run, units = "hours") < AUDIT_REUSE_HOURS) {
+      data_store$audit_flags <- saved
+      showNotification(paste0("Showing the ", audit_year, " audit run ", format_stamp(run),
+                              ". It can be re-run a day after that."), type = "message")
       return()
     }
 
@@ -408,7 +568,7 @@ server <- function(input, output, session) {
     }
     assign(audit_key, Sys.time(), envir = refresh_log)
 
-    codes <- unique(unlist(pollutants_default))
+    codes <- AUDIT_CODES
 
     # Pull the official annual summaries: one statewide call per parameter code.
     # A code AQS did not answer for (HTTP error, rate limit) is unknown, not
@@ -474,6 +634,7 @@ server <- function(input, output, session) {
       )
 
     attr(flags, "run") <- Sys.time()
+    attr(flags, "n_codes") <- length(codes)
     saveRDS(flags, audit_path)
     data_store$audit_flags <- flags
     showNotification(
@@ -490,16 +651,22 @@ server <- function(input, output, session) {
     }
     yr <- if (nrow(flags) > 0) flags$audit_year[1] else default_audit_year()
     run <- attr(flags, "run")
-    run_note <- p(class = "text-muted small",
-                  if (is.null(run)) "Saved audit (run date not recorded). 'Sync Latest Data' clears it so a fresh audit can run."
-                  else paste0("Audit run ", format_stamp(run), "."))
+    n_codes <- attr(flags, "n_codes")
+    closed_since <- attr(flags, "closed_since") %||% 0
+    run_note <- p(class = "text-muted small", paste0(
+      if (is.null(run)) "Saved audit (run date not recorded). Click 'Audit AQS Data Reporting' to run a new one."
+      else paste0("Audit run ", format_stamp(run), "."),
+      if (!is.null(n_codes)) paste0(" Checked ", n_codes, " of ", N_AQS_CODES, " AQS parameter codes."),
+      if (closed_since > 0) paste0(" ", closed_since, " flagged record(s) no longer shown: closed in AQS since the audit.")))
     if (nrow(flags) == 0) {
-      tagList(p(class = "text-success", HTML(paste0("<b>&#10003; Clean:</b> every open monitor record submitted ", yr, " data to AQS."))),
+      tagList(p(class = "text-success", HTML(paste0(
+        "<b>&#10003; Clean:</b> every open monitor record checked has ", yr, " data in AQS."))),
               run_note)
     } else {
       tagList(p(class = "text-danger", HTML(paste0(
-        "<b>&#9888; ", nrow(flags), " open monitor record(s)</b> exist in AQS metadata but reported <b>no ", yr,
-        " data</b>. These are candidates for closure/correction via AQS monitor maintenance."
+        "<b>&#9888; ", nrow(flags), " open monitor record(s)</b> exist in AQS metadata but had <b>no ", yr,
+        " data</b> when the audit ran. Check for late or missing submissions first. If a record never should have ",
+        "reported, it is a candidate for closure via AQS monitor maintenance."
       ))), run_note)
     }
   })
@@ -546,30 +713,24 @@ server <- function(input, output, session) {
     cache_path <- state_cache_path(state_code)
 
     # Reset per-state metrics so a failed lookup can't inherit the previous
-    # state's county count; reload any cached reporting audit for this state
+    # state's county count
     data_store$total_counties_in_state <- NULL
-    audit_path <- audit_cache_path(state_code, default_audit_year())
-    data_store$audit_flags <- if (file.exists(audit_path)) readRDS(audit_path) else NULL
 
     # 1. Fetch Population (from Census API with app-lifetime caching)
-    pop_val <- get0(state_code, envir = pop_cache_env, ifnotfound = NULL)
-    if (is.null(pop_val)) {
-      tryCatch({
-        pop_data <- get_estimates(geography = "state", product = "population", state = state_name, vintage = 2023)
-        if ("variable" %in% colnames(pop_data)) {
-           val <- pop_data$value[toupper(pop_data$variable) == "POPESTIMATE"]
-           pop_val <- if(length(val) > 0 && !is.na(val[1])) val[1] else 0
-        } else {
-           pop_val <- if(nrow(pop_data) > 0 && !is.na(pop_data$value[1])) pop_data$value[1] else 0
-        }
-      }, error = function(e) {
-        showNotification(paste("Census API Error:", e$message), type = "warning")
-        pop_val <<- 0
-      })
-      assign(state_code, pop_val, envir = pop_cache_env)
+    pop <- get0(state_code, envir = pop_cache_env, ifnotfound = NULL)
+    if (is.null(pop)) {
+      pop <- fetch_population(state_name)
+      if (is.null(pop)) {
+        # Not cached, so the next visit tries again
+        showNotification("Census population lookup failed. Showing site counts only.", type = "warning")
+        pop <- list(value = 0, vintage = NULL)
+      } else {
+        assign(state_code, pop, envir = pop_cache_env)
+      }
     }
-    data_store$pop <- pop_val
-    
+    data_store$pop <- pop$value
+    data_store$pop_vintage <- pop$vintage
+
     # 2. Load Monitoring Data ('Sync Latest Data' forces a download)
     forced <- identical(data_store$sync_pending, state_code)
     data_store$sync_pending <- NULL
@@ -631,6 +792,7 @@ server <- function(input, output, session) {
     if (!is.null(raw_data) && nrow(raw_data) > 0) {
       raw_data <- prepare_raw(raw_data)
     }
+    data_store$audit_flags <- load_audit(state_code, raw_data)
 
     # 3. Official county count for this state (True Denominator), cached per
     # R process like population so cached visits cost no AQS call
@@ -687,17 +849,9 @@ server <- function(input, output, session) {
     raw <- raw %>% filter(pollutant_type %in% input$pollutants)
     
     # 2. Universal Regulatory Filter (State-Agnostic)
-    # A monitor AQS flags as the NAAQS primary is always regulatory, even if
-    # labeled SPM (40 CFR 58.20(c): FRM/FEM SPM data >24 months is
-    # NAAQS-comparable). Otherwise exclude AQI-only PM2.5 (88502) and
-    # explicitly non-regulatory monitor types.
+    # (see is_regulatory)
     if (input$reg_only) {
-      raw <- raw %>%
-        filter(
-          (!is.na(naaqs_primary_monitor) & naaqs_primary_monitor == "Y") |
-          (parameter_code != "88502" &
-             !grepl(NON_REG_MONITOR_TYPES, monitor_type, ignore.case = TRUE))
-        )
+      raw <- raw %>% filter(is_regulatory(parameter_code, monitor_type, naaqs_primary_monitor))
     }
 
     # 3. Network Program Filter (classification precomputed in prepare_raw)
@@ -740,42 +894,14 @@ server <- function(input, output, session) {
         close_date = as_date(close_date),
         calc_close = if_else(is.na(close_date), Sys.Date(), close_date),
         
-        # Detect Method (FRM/FEM)
-        method_type = case_when(
-          grepl("FRM", last_method_description, ignore.case = TRUE) ~ "FRM",
-          grepl("FEM", last_method_description, ignore.case = TRUE) ~ "FEM",
-          grepl("Continuous", last_method_description, ignore.case = TRUE) ~ "Continuous",
-          TRUE ~ ""
-        ),
-        
-        # Extract Clean Instrument Name (Hardware First + Gaseous Decoder)
-        instrument_name = case_when(
-          # 1. Gaseous Hardware Decoding (Enriching 'Instrumental')
-          parameter_code == "44201" & grepl("ULTRA VIOLET|UV ABSORPTION", last_method_description, ignore.case = TRUE) ~ 
-            "UV Photometric (Thermo 49/API 400)",
-          parameter_code == "42401" & grepl("FLUORESCENCE", last_method_description, ignore.case = TRUE) ~ 
-            "Fluorescence Analyzer (Thermo 43/API 100)",
-          parameter_code == "42602" & grepl("CHEMILUMINESCENCE", last_method_description, ignore.case = TRUE) ~ 
-            "Chemiluminescence (Thermo 42/API 200)",
-          parameter_code == "42101" & grepl("INFRARED|NDIR|\\bIR\\b", last_method_description, ignore.case = TRUE) ~
-            "NDIR Gas Analyzer (Thermo 48/API 300)",
-            
-          # 2. Particulate Hardware Extraction
-          grepl("Correction Factor - ", last_method_description) ~ sub(".*Correction Factor - ", "", last_method_description),
-          TRUE ~ sub(" [;\\-].*", "", last_method_description)
-        ),
-        instrument_name = sub(" - .*", "", instrument_name), # Cleanup secondary hyphens
-        # Final Generic Cleanup
-        instrument_name = if_else(instrument_name == "INSTRUMENTAL", "Automated Gas Analyzer", instrument_name),
-        
-        # Universal Regulatory Check (AQS NAAQS-primary designation wins;
-        # see 40 CFR 58.20(c) for SPM comparability)
-        is_reg = case_when(
-          !is.na(naaqs_primary_monitor) & naaqs_primary_monitor == "Y" ~ TRUE,
-          parameter_code == "88502" ~ FALSE,
-          grepl(NON_REG_MONITOR_TYPES, monitor_type, ignore.case = TRUE) ~ FALSE,
-          TRUE ~ TRUE
-        ),
+        is_reg = is_regulatory(parameter_code, monitor_type, naaqs_primary_monitor),
+
+        # AQS gives only the latest method, so say when it began if the monitor
+        # is older than that
+        method_since = if_else(
+          !is.na(last_method_begin_date) & !is.na(open_date) & instrument_name != "" &
+            year(last_method_begin_date) > year(open_date),
+          paste0(" (method since ", year(last_method_begin_date), ")"), ""),
 
         # Operational Timeline Text
         date_text = if_else(is.na(close_date), 
@@ -788,9 +914,9 @@ server <- function(input, output, session) {
         poll_tag = htmlEscape(paste0(
           pollutant_type,
           " (POC ", poc,
-          if_else(instrument_name != "", paste0(" - ", instrument_name), ""),
+          if_else(instrument_name != "", paste0(" - ", instrument_name, method_since), ""),
           if_else(method_type != "", paste0(" - ", method_type), ""),
-          if_else(is_reg, "", " - Non-Reg"),
+          if_else(is_reg | !parameter_code %in% NAAQS_CODES, "", " - Non-Reg"),
           if_else(!is.na(no_data_year), paste0(" - ⚠ NO ", no_data_year, " DATA"), ""),
           " - [", date_text, "])"
         ))
@@ -810,7 +936,7 @@ server <- function(input, output, session) {
         address                = first(na.omit(address)),
         elevation              = first(na.omit(elevation)),
         cbsa_name              = first(na.omit(cbsa_name)),
-        monitoring_agency      = first(na.omit(monitoring_agency)),
+        monitoring_agency      = paste(sort(unique(na.omit(monitoring_agency))), collapse = "; "),
         monitor_type           = paste(sort(unique(na.omit(monitor_type))), collapse = ", "),
         measurement_scale      = first(na.omit(measurement_scale)),
         tribe_name             = first(na.omit(tribe_name)),
@@ -851,25 +977,21 @@ server <- function(input, output, session) {
     hist <- processed_history()
     shiny::validate(need(nrow(hist) > 0, "No data..."))
     active <- sum(hist$Status == "Active")
+    n_agencies <- filtered_raw() %>% filter(is.na(close_date)) %>%
+      summarize(n = n_distinct(monitoring_agency, na.rm = TRUE)) %>% pull(n)
+    box <- function(headline, note) HTML(paste0(
+      "<div>", headline, "</div><div class='box-note' style='font-size: 0.6em; opacity: 0.8;'>", note, "</div>"))
+    who <- paste0(active, " sites, ", n_agencies, if (n_agencies == 1) " agency" else " agencies")
     
     if (is.na(data_store$pop)) {
-      # Tri-state Loading View
-      HTML(paste0(
-        "<div>", active, " Active Sites</div>",
-        "<div style='font-size: 0.6em; opacity: 0.8;'>Loading Population...</div>"
-      ))
+      box(paste(active, "Active Sites"), "Loading Population...")
     } else if (data_store$pop > 0) {
       density <- round(active / (data_store$pop / 100000), 2)
-      pop_fmt <- format(data_store$pop, big.mark = ",")
-      HTML(paste0(
-        "<div>", density, " Active Sites / 100k</div>",
-        "<div style='font-size: 0.6em; opacity: 0.8;'>Pop: ", pop_fmt, "</div>"
-      ))
+      box(paste(density, "Active Sites / 100k"),
+          paste0(who, "<br>Pop: ", format(data_store$pop, big.mark = ","),
+                 if (!is.null(data_store$pop_vintage)) paste0(" (", data_store$pop_vintage, ")")))
     } else {
-      HTML(paste0(
-        "<div>", active, " Active Sites</div>",
-        "<div style='font-size: 0.6em; opacity: 0.8;'>Pop: Unknown (Census lookup failed)</div>"
-      ))
+      box(paste(active, "Active Sites"), paste0(who, "<br>Pop: no Census estimate available"))
     }
   })
   
@@ -883,7 +1005,7 @@ server <- function(input, output, session) {
       newest <- hist %>% arrange(desc(Site_Established)) %>% slice(1)
       
       HTML(paste0(
-        "<div style='font-size: 0.55em; line-height: 1.35;'>",
+        "<div class='box-note' style='font-size: 0.55em; line-height: 1.35;'>",
         "<b>Oldest Active:</b> ", htmlEscape(oldest$local_site_name), " (", year(oldest$Site_Established), ")<br>",
         "<b>Newest Overall:</b> ", htmlEscape(newest$local_site_name), " (", year(newest$Site_Established), ")",
         "</div>"
@@ -1047,29 +1169,26 @@ server <- function(input, output, session) {
       mutate(
         open = as_date(open_date), 
         close = as_date(close_date),
-        # 1. Robust Method Detection (Hardware First)
-        is_frm = grepl("FRM|Manual|Gravimetric|Sequential|Sampl|2025", last_method_description, ignore.case = TRUE) & 
-                 !grepl("FEM|Continuous|Broadband|T640|BAM|TEOM", last_method_description, ignore.case = TRUE),
+        # 1. FRM by EPA method code; other 88101/88502 filter samplers (e.g.
+        # speciation) are neither FRM nor continuous
+        is_filter = grepl("Gravimetric|Sequential|Sampler", last_method_description, ignore.case = TRUE) &
+                    !grepl("TEOM|FDMS|BAM|Broadband", last_method_description, ignore.case = TRUE),
         
         plot_group = case_when(
           pollutant_type != "PM2.5" ~ pollutant_type,
-          is_frm ~ "PM2.5 (FRM)",
+          method_type == "FRM" ~ "PM2.5 (FRM)",
+          is_filter ~ "PM2.5 (Other Filter)",
           TRUE ~ "PM2.5 (Continuous)"
         ),
         
         # 2. Determine Fill Type for the Stacked Area
-        is_reg = case_when(
-          !is.na(naaqs_primary_monitor) & naaqs_primary_monitor == "Y" ~ TRUE,
-          parameter_code == "88502" ~ FALSE,
-          grepl(NON_REG_MONITOR_TYPES, monitor_type, ignore.case = TRUE) ~ FALSE,
-          TRUE ~ TRUE
-        ),
+        is_reg = is_regulatory(parameter_code, monitor_type, naaqs_primary_monitor),
         
         fill_type = case_when(
           pollutant_type != "PM2.5" ~ pollutant_type,
           plot_group == "PM2.5 (FRM)" ~ "PM2.5 (FRM)",
           is_reg ~ "Regulatory (88101)",
-          TRUE ~ "Non-Regulatory (88502/TEOM)"
+          TRUE ~ "Non-Regulatory (SPM/88502)"
         )
       )
     
@@ -1085,8 +1204,11 @@ server <- function(input, output, session) {
         group_by(plot_group, fill_type) %>%
         summarize(
           Count = n_distinct(paste(state_code, county_code, site_number)),
-          # Pick a representative method/hardware string for the year
-          raw_method = first(last_method_description),
+          # Most common instrument for the year
+          Method = {
+            named <- instrument_name[instrument_name != ""]
+            if (length(named) > 0) names(sort(table(named), decreasing = TRUE))[1] else NA_character_
+          },
           .groups = "drop"
         ) %>%
         mutate(Year = y)
@@ -1095,44 +1217,12 @@ server <- function(input, output, session) {
       tidyr::complete(Year = years_seq, 
                       tidyr::nesting(plot_group, fill_type), 
                       fill = list(Count = 0)) %>%
-      # Clean the hardware names (Professional Terminology Upgrade with Gaseous Decoder)
-      mutate(
-        Method = case_when(
-          is.na(raw_method) ~ "Method Not Specified",
-          
-          # 1. Professional Mapping for Gaseous Methods
-          grepl("ULTRA VIOLET|UV ABSORPTION", raw_method, ignore.case = TRUE) ~ "UV Photometric (Thermo 49/API 400)",
-          grepl("FLUORESCENCE", raw_method, ignore.case = TRUE) ~ "Fluorescence Analyzer (Thermo 43/API 100)",
-          grepl("CHEMILUMINESCENCE", raw_method, ignore.case = TRUE) ~ "Chemiluminescence (Thermo 42/API 200)",
-          # Word-bounded so 'IR' cannot match 'Air Sampler' etc.
-          grepl("INFRARED|NDIR|\\bIR\\b", raw_method, ignore.case = TRUE) ~ "NDIR Gas Analyzer (Thermo 48/API 300)",
-          
-          # 2. Standard Hardware Extraction
-          grepl(" - ", raw_method) ~ {
-            name <- sub(" - .*", "", raw_method)
-            # Strip EPA prefixes
-            name <- sub(".*: |.* - |PM2.5 SCC w/Correction Factor - |Correction Factor - ", "", name)
-            # Refine Generic Terminology
-            case_when(
-              grepl("Instrumental", name, ignore.case = TRUE) ~ "Automated Gas Analyzer",
-              name == "Manual" ~ "Filter-Based Sampling",
-              name == "Gravimetric" ~ "Laboratory Analysis",
-              TRUE ~ name
-            )
-          },
-          raw_method == "Instrumental" ~ "Continuous Analyzer",
-          raw_method == "Manual" ~ "Filter-Based Sampling",
-          raw_method == "Gravimetric" ~ "Laboratory Analysis",
-          TRUE ~ raw_method
-        )
-      ) %>%
-      # Ensure any remaining 'Instrumental' prefixes are cleaned up
-      mutate(Method = sub("^Instrumental - ", "", Method)) %>%
+      mutate(Method = tidyr::replace_na(Method, "Method Not Specified")) %>%
       # Strict ordering to prevent trace ghosting
       arrange(plot_group, Year, fill_type) %>%
       mutate(tooltip_text = paste0("<b>Year: ", Year, "</b><br>",
                                    "Type: ", fill_type, "<br>",
-                                   "Method: ", Method, "<br>",
+                                   "Most common method: ", Method, "<br>",
                                    "Active Total: ", Count))
     
     # Use geom_col (width=1) instead of geom_area for bulletproof tooltips
